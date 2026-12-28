@@ -143,11 +143,13 @@ tg_curl() {
   fi
 }
 
+CANCEL_KB='{"keyboard":[["❌ Отмена"]],"resize_keyboard":true}'
+
 main_keyboard() {
   if has_hydra; then
-    echo '{"keyboard":[["📊 Статус","🐉 HydraRoute"],["🌐 VPN","🔀 Политики"],["📱 WireGuard","🏠 Устройства"],["🚀 Скорость","⚡ Wake-on-LAN"],["🔄 Перезагрузка"]],"resize_keyboard":true}'
+    echo '{"keyboard":[["📊 Статус","🐉 HydraRoute"],["🌐 VPN","🔀 Политики"],["📱 WireGuard","🏠 Устройства"],["🚀 Скорость","⚡ Wake-on-LAN"],["📋 Журнал","🔄 Перезагрузка"]],"resize_keyboard":true}'
   else
-    echo '{"keyboard":[["📊 Статус","🌐 VPN"],["🔀 Политики","📱 WireGuard"],["🏠 Устройства","🚀 Скорость"],["⚡ Wake-on-LAN","🔄 Перезагрузка"]],"resize_keyboard":true}'
+    echo '{"keyboard":[["📊 Статус","🌐 VPN"],["🔀 Политики","📱 WireGuard"],["🏠 Устройства","🚀 Скорость"],["⚡ Wake-on-LAN","📋 Журнал"],["🔄 Перезагрузка"]],"resize_keyboard":true}'
   fi
 }
 
@@ -191,6 +193,20 @@ is_allowed() {
 
 get_router_model() {
   ndmc -c "show version" 2>/dev/null | awk -F': ' '/description:/ {print $2; exit}'
+}
+
+get_iface_desc() {
+  ndmc -c "show interface $1" 2>/dev/null | awk -F': ' '/description:/ {print $2; exit}'
+}
+
+get_policy_gw() {
+  POL_NAME="$1"
+  ndmc -c "show ip policy" 2>/dev/null | awk -v p="$POL_NAME" '
+    $0 ~ ("name = " p ",") {f=1; next}
+    f && /policy, name =/ {exit}
+    f && /0\.0\.0\.0\/0/ {g=1; next}
+    g && /interface:/ {print $2; exit}
+  '
 }
 
 get_all_policies() {
@@ -260,37 +276,163 @@ cmd_status() {
   fi
 }
 
-send_vpn_menu() {
-  CHAT_ID="$1"
-  VPNS="$(get_all_vpn_ifaces)"
-  if [ -z "$VPNS" ]; then
-    send_msg "$CHAT_ID" "🌐 <b>VPN-подключения</b>\n\nНа роутере пока нет настроенных клиентских VPN-подключений.\n➕ Добавить L2TP/IPsec: <code>/addl2tp Имя сервер логин пароль PSK</code>"
+cmd_log() {
+  LOGS=$(ndmc -c "show log once" 2>/dev/null | awk '
+    /^[A-Z] \[/ {
+      if (buf != "") print buf
+      buf = $0
+      next
+    }
+    /^[[:space:]]+/ {
+      sub(/^[[:space:]]+/, " ")
+      if (buf != "") buf = buf $0
+      next
+    }
+    END { if (buf != "") print buf }
+  ' | tail -n 10)
+  if [ -z "$LOGS" ]; then
+    printf "📋 <b>Журнал роутера</b>\n\nНе удалось получить записи журнала."
     return
   fi
-  OUT="🌐 <b>VPN-подключения</b>\n\n"
+  printf "📋 <b>Журнал роутера (последние 10):</b>\n\n"
+  echo "$LOGS" | awk '
+    {
+      lvl = substr($0, 1, 1)
+      icon = "•"
+      if (lvl == "I") icon = "ℹ️"
+      else if (lvl == "N") icon = "📌"
+      else if (lvl == "W") icon = "⚠️"
+      else if (lvl == "E" || lvl == "C") icon = "❌"
+      line = $0
+      gsub(/&/, "\\&amp;", line)
+      gsub(/</, "\\&lt;", line)
+      gsub(/>/, "\\&gt;", line)
+      if (length(line) > 220) line = substr(line, 1, 217) "..."
+      printf "%d. %s <code>%s</code>\n", NR, icon, line
+    }
+  '
+}
+
+send_vpn_menu() {
+  CHAT_ID="$1"
+  OUT="🌐 <b>Подключения (Ethernet и VPN)</b>\n\n"
+  ISP_INFO=$(ndmc -c "show interface ISP" 2>/dev/null || true)
+  ISP_CONN=$(echo "$ISP_INFO" | awk -F': ' '/connected:/ {print $2; exit}')
+  ISP_ADDR=$(echo "$ISP_INFO" | awk -F': ' '/^\s*address:/ {print $2; exit}')
+  if [ "$ISP_CONN" = "yes" ]; then
+    OUT="${OUT}🟢 <b>ISP (Ethernet)</b> — ${ISP_ADDR}\n"
+  else
+    OUT="${OUT}⚪ ISP (Ethernet) — не подключён\n"
+  fi
+
+  VPNS="$(get_all_vpn_ifaces)"
   BTN_LINES=""
-  echo "$VPNS" > /tmp/tgbot_vpn_tmp
-  while IFS='|' read -r IF DESC STATE CONN ADDR; do
-    [ -z "$IF" ] && continue
-    if [ "$CONN" = "yes" ]; then
-      OUT="${OUT}🟢 <b>${IF} (${DESC})</b> — ${ADDR}\n"
-      BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC} (${IF})|vpntog:${IF}:down\n"
-    elif [ "$STATE" = "up" ]; then
-      OUT="${OUT}🟡 <b>${IF} (${DESC})</b> — подключается...\n"
-      BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC} (${IF})|vpntog:${IF}:down\n"
+  if [ -n "$VPNS" ]; then
+    echo "$VPNS" > /tmp/tgbot_vpn_tmp
+    while IFS='|' read -r IF DESC STATE CONN ADDR; do
+      [ -z "$IF" ] && continue
+      if [ "$CONN" = "yes" ]; then
+        OUT="${OUT}🟢 <b>${IF} (${DESC})</b> — ${ADDR}\n"
+        BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC}|vpntog:${IF}:down|⭐ Главный ${DESC}|vpnmain:${IF}\n"
+      elif [ "$STATE" = "up" ]; then
+        OUT="${OUT}🟡 <b>${IF} (${DESC})</b> — подключается...\n"
+        BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC}|vpntog:${IF}:down|⭐ Главный ${DESC}|vpnmain:${IF}\n"
+      else
+        OUT="${OUT}⚪ ${IF} (${DESC}) — выключен\n"
+        BTN_LINES="${BTN_LINES}▶ Вкл ${DESC}|vpntog:${IF}:up|⭐ Главный ${DESC}|vpnmain:${IF}\n"
+      fi
+    done < /tmp/tgbot_vpn_tmp
+    rm -f /tmp/tgbot_vpn_tmp
+  else
+    OUT="${OUT}⚪ Клиентских VPN-подключений пока нет\n"
+  fi
+
+  POLS_SUMMARY=$(get_all_policies | while IFS='|' read -r pid pdesc; do
+    [ -z "$pid" ] && continue
+    gw="$(get_policy_gw "$pid")"
+    if [ -n "$gw" ]; then
+      gdesc="$(get_iface_desc "$gw")"
+      [ "$gw" = "ISP" ] && gdesc="Ethernet"
+      printf "• <b>%s:</b> <code>%s</code> (%s)\n" "$pdesc" "$gw" "${gdesc:-$gw}"
     else
-      OUT="${OUT}⚪ ${IF} (${DESC}) — выключен\n"
-      BTN_LINES="${BTN_LINES}▶ Вкл ${DESC} (${IF})|vpntog:${IF}:up\n"
+      printf "• <b>%s:</b> <i>нет активного</i>\n" "$pdesc"
     fi
-  done < /tmp/tgbot_vpn_tmp
-  rm -f /tmp/tgbot_vpn_tmp
+  done)
+  if [ -n "$POLS_SUMMARY" ]; then
+    OUT="${OUT}\n🎯 <b>Активные шлюзы политик:</b>\n${POLS_SUMMARY}"
+  fi
 
   KB_JSON=$(printf "%b" "$BTN_LINES" | grep -v '^$' | jq -Rn '
-    {inline_keyboard: ([
-      inputs | split("|") | [{text: .[0], callback_data: .[1]}]
-    ] + [[{text: "➕ Добавить L2TP/IPsec", callback_data: "vpn:addl2tp"}]])}
-  ' 2>/dev/null || echo '{"inline_keyboard":[]}')
+    {inline_keyboard: (
+      [[{text: "⭐ Главный Ethernet (ISP)", callback_data: "vpnmain:ISP"}]]
+      + [inputs | split("|") | [{text: .[0], callback_data: .[1]}, {text: .[2], callback_data: .[3]}]]
+      + [[{text: "➕ L2TP/IPsec", callback_data: "vpn:add:L2TP"}, {text: "➕ PPTP (MPPE)", callback_data: "vpn:add:PPTP"}, {text: "➕ SSTP", callback_data: "vpn:add:SSTP"}]]
+    )}
+  ' 2>/dev/null || echo '{"inline_keyboard":[[{"text":"⭐ Главный Ethernet (ISP)","callback_data":"vpnmain:ISP"}],[{"text":"➕ L2TP/IPsec","callback_data":"vpn:add:L2TP"},{"text":"➕ PPTP (MPPE)","callback_data":"vpn:add:PPTP"},{"text":"➕ SSTP","callback_data":"vpn:add:SSTP"}]]}')
   send_msg "$CHAT_ID" "$(printf "%b" "$OUT")" "$KB_JSON"
+}
+
+make_vpn_primary() {
+  TARGET="$1"
+  POL="${2:-DEFAULT}"
+  ndmc -c "interface ${TARGET} up" >/dev/null 2>&1
+  if [ "$POL" = "DEFAULT" ]; then
+    ISP_G=$(ndmc -c "show interface ISP" 2>/dev/null | awk -F': ' '/^[[:space:]]*priority:/ {print $2; exit}')
+    [ -z "$ISP_G" ] && ISP_G=49325
+    if [ "$TARGET" = "ISP" ]; then
+      MAX_G=$(ndmc -c "show running-config" 2>/dev/null | awk '/^[[:space:]]*ip global [0-9]+/ {if ($3+0 > m) m=$3+0} END {print (m > 0 ? m : 49325)}')
+      if [ "$ISP_G" -le "$MAX_G" ]; then
+        NEW_ISP=$((MAX_G + 100))
+        [ "$NEW_ISP" -gt 65000 ] && NEW_ISP=65000
+        ndmc -c "interface ISP ip global ${NEW_ISP}" >/dev/null 2>&1
+      fi
+    else
+      SECOND_G=$((ISP_G - 10))
+      LOWER_G=$((ISP_G - 500))
+      [ "$SECOND_G" -lt 1000 ] && SECOND_G=1000
+      [ "$LOWER_G" -lt 500 ] && LOWER_G=500
+      for IF in $(ndmc -c "show running-config" 2>/dev/null | awk '/^interface (L2TP|PPTP|SSTP|OpenVPN|Wireguard)[0-9]+$/ {print $2}'); do
+        [ "$IF" = "$TARGET" ] && continue
+        PRIO=$(ndmc -c "show interface ${IF}" 2>/dev/null | awk -F': ' '/^[[:space:]]*priority:/ {print $2; exit}')
+        if [ "${PRIO:-0}" -ge "$SECOND_G" ]; then
+          ndmc -c "interface ${IF} ip global ${LOWER_G}" >/dev/null 2>&1 || true
+        fi
+      done
+      ndmc -c "interface ${TARGET} ip global ${SECOND_G}" >/dev/null 2>&1
+    fi
+  else
+    ndmc -c "ip policy ${POL} permit global ${TARGET} order 0" >/dev/null 2>&1
+  fi
+  ndmc -c "system configuration save" >/dev/null 2>&1
+}
+
+send_vpn_policy_picker() {
+  CHAT_ID="$1"
+  TARGET="$2"
+  TDESC="$(get_iface_desc "$TARGET")"
+  [ "$TARGET" = "ISP" ] && TDESC="Ethernet"
+  BTNS=$(get_all_policies | while IFS='|' read -r pid pdesc; do
+    [ -z "$pid" ] && continue
+    gw="$(get_policy_gw "$pid")"
+    gdesc=""
+    [ -n "$gw" ] && gdesc="$(get_iface_desc "$gw")"
+    [ "$gw" = "ISP" ] && gdesc="Ethernet"
+    if [ -n "$gw" ]; then
+      printf "🎯 %s (сейчас: %s)|vpnpol:%s:%s\n" "$pdesc" "${gdesc:-$gw}" "$TARGET" "$pid"
+    else
+      printf "🎯 %s|vpnpol:%s:%s\n" "$pdesc" "$TARGET" "$pid"
+    fi
+  done)
+  if [ "$TARGET" = "ISP" ]; then
+    DEF_BTN="🏠 Политика по умолчанию (1-м)"
+  else
+    DEF_BTN="🏠 По умолчанию (2-м после Ethernet)"
+  fi
+  BTNS="${BTNS}
+${DEF_BTN}|vpnpol:${TARGET}:DEFAULT
+⬅️ Назад к VPN|vpn:back"
+  KB_JSON=$(printf "%s\n" "$BTNS" | grep -v '^$' | jq -Rn '{inline_keyboard: [inputs | split("|") | [{text: .[0], callback_data: .[1]}]]}' 2>/dev/null || echo '{"inline_keyboard":[]}')
+  send_msg "$CHAT_ID" "⭐ Приоритет для <b>${TARGET} (${TDESC:-$TARGET})</b>.\n\nВыберите, для какой <b>политики доступа</b>:" "$KB_JSON"
 }
 
 send_policies_devices_menu() {
@@ -477,22 +619,68 @@ cmd_devices() {
   printf "🏠 <b>Устройства онлайн</b>\n\n%s" "${LIST:-Нет активных устройств}"
 }
 
-cmd_speed() {
-  URL="https://dl.google.com/go/go1.22.0.linux-amd64.tar.gz"
-  RANGE="0-20971519"
-  ISPIF="$(get_isp_if)"
-  OUT="🚀 <b>Замер скорости (20 МБ, Google CDN)</b>\n\n"
-  if [ -n "$ISPIF" ]; then
-    RAW=$(curl -s --interface "$ISPIF" -r "$RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect}" "$URL" 2>/dev/null || echo "0 0")
-    RES=$(echo "$RAW" | awk '{printf "%.1f Мбит/с (пинг %.0f мс)", ($1+0)*8/1000000, ($2+0)*1000}')
-    OUT="${OUT}🌐 <b>Основной (${ISPIF}):</b> ${RES}\n"
+measure_ping() {
+  DEV="$1"; HOST="$2"
+  P=$(ping -4 -I "$DEV" -c 2 -W 2 "$HOST" 2>/dev/null | awk -F'/' '/round-trip|rtt/ {v=$(NF-1)+0; if(v<10) printf "%.1f", v; else printf "%.0f", v; exit}')
+  if [ -z "$P" ]; then
+    P=$(ping -I "$DEV" -c 2 -W 2 "$HOST" 2>/dev/null | awk -F'/' '/round-trip|rtt/ {v=$(NF-1)+0; if(v<10) printf "%.1f", v; else printf "%.0f", v; exit}')
   fi
-  for dev in $(list_vpn_devs); do
-    [ "$dev" = "$ISPIF" ] && continue
-    RAW=$(curl -s --interface "$dev" -r "$RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect}" "$URL" 2>/dev/null || echo "0 0")
-    RES=$(echo "$RAW" | awk '{printf "%.1f Мбит/с (пинг %.0f мс)", ($1+0)*8/1000000, ($2+0)*1000}')
-    OUT="${OUT}🟢 <b>VPN (${dev}):</b> ${RES}\n"
-  done
+  echo "$P"
+}
+
+fmt_speed() {
+  RAW="$1"; PING_MS="$2"
+  echo "$RAW" | awk -v p="$PING_MS" '{
+    spd=($1+0)*8/1000000;
+    if (spd <= 0.05) {
+      if (p != "") printf "ошибка/таймаут (%s мс)", p;
+      else printf "недоступен";
+    } else {
+      if (p != "") ms=p;
+      else if ($2+0 > $3+0) ms=sprintf("%.0f", ($2-$3)*1000);
+      else ms="—";
+      printf "%.1f Мбит/с (%s мс)", spd, ms;
+    }
+  }'
+}
+
+cmd_speed() {
+  G_URL="https://dl.google.com/go/go1.22.0.linux-amd64.tar.gz"
+  G_RANGE="0-31457279"
+  Y_URL="https://download.cdn.yandex.net/browser/yandex/ru/Yandex.exe"
+  Y_RANGE="0-20971519"
+  ISPIF="$(get_isp_if)"
+  OUT="🚀 <b>Замер скорости (Google + Яндекс CDN)</b>\n<i>Скачивание: 30 МБ с Google CDN и 20 МБ с Яндекс CDN (в 1 поток)</i>\n\n"
+  if [ -n "$ISPIF" ]; then
+    G_RAW=$(curl -4 -s --interface "$ISPIF" -r "$G_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$G_URL" 2>/dev/null || echo "0 0 0")
+    G_PING=$(measure_ping "$ISPIF" "dl.google.com")
+    G_RES=$(fmt_speed "$G_RAW" "$G_PING")
+    Y_RAW=$(curl -4 -s --interface "$ISPIF" -L -r "$Y_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$Y_URL" 2>/dev/null || echo "0 0 0")
+    Y_PING=$(measure_ping "$ISPIF" "download.cdn.yandex.net")
+    Y_RES=$(fmt_speed "$Y_RAW" "$Y_PING")
+    OUT="${OUT}🌐 <b>Прямой ISP (${ISPIF}):</b>\n  • Google: ${G_RES}\n  • Яндекс: ${Y_RES}\n\n"
+  fi
+  FOUND_VPN=0
+  VPNS="$(get_all_vpn_ifaces)"
+  if [ -n "$VPNS" ]; then
+    echo "$VPNS" > /tmp/tgbot_spd_tmp
+    while IFS='|' read -r IF DESC STATE CONN ADDR; do
+      [ "$CONN" != "yes" ] && continue
+      [ -z "$ADDR" ] && continue
+      DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$ADDR" '$4 == ip || index($4, ip "/")==1 {print $2; exit}')
+      [ -z "$DEV" ] && continue
+      FOUND_VPN=1
+      G_RAW=$(curl -4 -s --interface "$DEV" -r "$G_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$G_URL" 2>/dev/null || echo "0 0 0")
+      G_PING=$(measure_ping "$DEV" "dl.google.com")
+      G_RES=$(fmt_speed "$G_RAW" "$G_PING")
+      Y_RAW=$(curl -4 -s --interface "$DEV" -L -r "$Y_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$Y_URL" 2>/dev/null || echo "0 0 0")
+      Y_PING=$(measure_ping "$DEV" "download.cdn.yandex.net")
+      Y_RES=$(fmt_speed "$Y_RAW" "$Y_PING")
+      OUT="${OUT}🟢 <b>${IF} (${DESC}):</b>\n  • Google: ${G_RES}\n  • Яндекс: ${Y_RES}\n"
+    done < /tmp/tgbot_spd_tmp
+    rm -f /tmp/tgbot_spd_tmp
+  fi
+  [ "$FOUND_VPN" = "0" ] && OUT="${OUT}⚪ Активных VPN-подключений нет\n"
   printf "%b" "$OUT"
 }
 
@@ -569,21 +757,21 @@ cmd_del_domain() {
   printf "🗑 Удалён <code>%s</code> из domain.conf." "$DOM"
 }
 
-cmd_add_l2tp() {
-  NAME="$1"; SRV="$2"; USER="$3"; PASS="$4"; PSK="${5:-}"
-  if [ -z "$NAME" ] || [ -z "$SRV" ] || [ -z "$USER" ] || [ -z "$PASS" ]; then
-    printf "❌ Формат:\n<code>Название сервер логин пароль [PSK]</code>"
+cmd_add_vpn() {
+  TYPE="$1"; NAME="$2"; SRV="$3"; USER="$4"; PASS="$5"; PSK="${6:-}"
+  if [ -z "$TYPE" ] || [ -z "$NAME" ] || [ -z "$SRV" ] || [ -z "$USER" ] || [ -z "$PASS" ]; then
+    printf "❌ Недостаточно данных для создания %s." "${TYPE:-VPN}"
     return
   fi
   IDX=""
   for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if ! ndmc -c "show interface L2TP${i}" 2>/dev/null | grep -q "id: L2TP${i}"; then
+    if ! ndmc -c "show interface ${TYPE}${i}" 2>/dev/null | grep -q "id: ${TYPE}${i}"; then
       IDX="$i"
       break
     fi
   done
-  [ -z "$IDX" ] && { printf "❌ Нет свободных слотов L2TP (0–15)."; return; }
-  IF="L2TP${IDX}"
+  [ -z "$IDX" ] && { printf "❌ Нет свободных слотов %s (0–15)." "$TYPE"; return; }
+  IF="${TYPE}${IDX}"
   ndmc -c "interface ${IF}" >/dev/null 2>&1
   ndmc -c "interface ${IF} description ${NAME}" >/dev/null 2>&1
   ndmc -c "interface ${IF} role misc" >/dev/null 2>&1
@@ -591,20 +779,121 @@ cmd_add_l2tp() {
   ndmc -c "interface ${IF} peer ${SRV}" >/dev/null 2>&1
   ndmc -c "interface ${IF} authentication identity ${USER}" >/dev/null 2>&1
   ndmc -c "interface ${IF} authentication password ${PASS}" >/dev/null 2>&1
-  [ -n "$PSK" ] && ndmc -c "interface ${IF} ipsec preshared-key ${PSK}" >/dev/null 2>&1
+  if [ "$TYPE" = "L2TP" ] && [ -n "$PSK" ]; then
+    ndmc -c "interface ${IF} ipsec preshared-key ${PSK}" >/dev/null 2>&1
+  elif [ "$TYPE" = "PPTP" ]; then
+    ndmc -c "interface ${IF} encryption mppe" >/dev/null 2>&1
+  fi
   ndmc -c "interface ${IF} ip mtu 1400" >/dev/null 2>&1
   ndmc -c "interface ${IF} ip tcp adjust-mss pmtu" >/dev/null 2>&1
   ndmc -c "interface ${IF} ipcp default-route" >/dev/null 2>&1
+  ndmc -c "interface ${IF} no ipcp name-servers" >/dev/null 2>&1
+  ndmc -c "ip name-server 8.8.8.8 \"\" on ${IF}" >/dev/null 2>&1
   ndmc -c "interface ${IF} ip global 100" >/dev/null 2>&1
+  ndmc -c "interface ${IF} connect via ISP" >/dev/null 2>&1
   ndmc -c "interface ${IF} up" >/dev/null 2>&1
   ndmc -c "system configuration save" >/dev/null 2>&1
   sleep 4
   CONN=$(ndmc -c "show interface ${IF}" 2>/dev/null | awk -F': ' '/connected:/ {print $2; exit}')
   ADDR=$(ndmc -c "show interface ${IF}" 2>/dev/null | awk -F': ' '/^\s*address:/ {print $2; exit}')
+  EXTRA=""
+  [ "$TYPE" = "PPTP" ] && EXTRA="\n• Шифрование: <b>MPPE (40/128 бит)</b>"
   if [ "$CONN" = "yes" ]; then
-    printf "✅ Создано и подключено <b>%s (%s)</b>!\nIP: <code>%s</code>" "$IF" "$NAME" "$ADDR"
+    printf "✅ Создано и подключено <b>%s (%s)</b>!\n• Сервер: <code>%s</code>\n• IP: <code>%s</code>%b" "$IF" "$NAME" "$SRV" "$ADDR" "$EXTRA"
   else
-    printf "✅ Создано <b>%s (%s)</b> (<code>%s</code>). Проверьте статус в <b>🌐 VPN</b>." "$IF" "$NAME" "$SRV"
+    printf "✅ Создано <b>%s (%s)</b> (<code>%s</code>)%b. Проверьте статус в <b>🌐 VPN</b>." "$IF" "$NAME" "$SRV" "$EXTRA"
+  fi
+}
+
+cmd_add_l2tp() {
+  cmd_add_vpn "L2TP" "$1" "$2" "$3" "$4" "${5:-}"
+}
+
+cmd_add_vpn_from() {
+  TYPE="$1"; NAME="$2"; SRV="$3"; SRC_IF="$4"
+  if [ -z "$TYPE" ] || [ -z "$NAME" ] || [ -z "$SRV" ] || [ -z "$SRC_IF" ]; then
+    printf "❌ Недостаточно данных для создания подключения."
+    return
+  fi
+  CFG=$(ndmc -c "show running-config" 2>/dev/null | awk -v tgt="$SRC_IF" '$0 == "interface " tgt {f=1; next} f && /^!/ {exit} f {print}')
+  USER_VAL=$(echo "$CFG" | awk '/authentication identity/ {print $3; exit}')
+  PASS_LINE=$(echo "$CFG" | awk '/authentication password/ {sub(/^[[:space:]]+/, ""); print; exit}')
+  PSK_LINE=$(echo "$CFG" | awk '/ipsec preshared-key/ {sub(/^[[:space:]]+/, ""); print; exit}')
+  if [ -z "$USER_VAL" ] || [ -z "$PASS_LINE" ]; then
+    printf "❌ Не удалось прочитать учётные данные из <b>%s</b>." "$SRC_IF"
+    return
+  fi
+  IDX=""
+  for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if ! ndmc -c "show interface ${TYPE}${i}" 2>/dev/null | grep -q "id: ${TYPE}${i}"; then
+      IDX="$i"
+      break
+    fi
+  done
+  [ -z "$IDX" ] && { printf "❌ Нет свободных слотов %s (0–15)." "$TYPE"; return; }
+  IF="${TYPE}${IDX}"
+  ndmc -c "interface ${IF}" >/dev/null 2>&1
+  ndmc -c "interface ${IF} description ${NAME}" >/dev/null 2>&1
+  ndmc -c "interface ${IF} role misc" >/dev/null 2>&1
+  ndmc -c "interface ${IF} security-level public" >/dev/null 2>&1
+  ndmc -c "interface ${IF} peer ${SRV}" >/dev/null 2>&1
+  ndmc -c "interface ${IF} authentication identity ${USER_VAL}" >/dev/null 2>&1
+  ndmc -c "interface ${IF} ${PASS_LINE}" >/dev/null 2>&1
+  if [ "$TYPE" = "L2TP" ] && [ -n "$PSK_LINE" ]; then
+    ndmc -c "interface ${IF} ${PSK_LINE}" >/dev/null 2>&1
+  elif [ "$TYPE" = "PPTP" ]; then
+    ndmc -c "interface ${IF} encryption mppe" >/dev/null 2>&1
+  fi
+  ndmc -c "interface ${IF} ip mtu 1400" >/dev/null 2>&1
+  ndmc -c "interface ${IF} ip tcp adjust-mss pmtu" >/dev/null 2>&1
+  ndmc -c "interface ${IF} ipcp default-route" >/dev/null 2>&1
+  ndmc -c "interface ${IF} no ipcp name-servers" >/dev/null 2>&1
+  ndmc -c "ip name-server 8.8.8.8 \"\" on ${IF}" >/dev/null 2>&1
+  ndmc -c "interface ${IF} ip global 100" >/dev/null 2>&1
+  ndmc -c "interface ${IF} connect via ISP" >/dev/null 2>&1
+  ndmc -c "interface ${IF} up" >/dev/null 2>&1
+  ndmc -c "system configuration save" >/dev/null 2>&1
+  sleep 4
+  CONN=$(ndmc -c "show interface ${IF}" 2>/dev/null | awk -F': ' '/connected:/ {print $2; exit}')
+  ADDR=$(ndmc -c "show interface ${IF}" 2>/dev/null | awk -F': ' '/^\s*address:/ {print $2; exit}')
+  SRC_DESC=$(get_iface_desc "$SRC_IF")
+  EXTRA=""
+  [ "$TYPE" = "PPTP" ] && EXTRA="\n• Шифрование: <b>MPPE (40/128 бит)</b>"
+  if [ "$CONN" = "yes" ]; then
+    printf "✅ Создано и подключено <b>%s (%s)</b>!\n• Сервер: <code>%s</code>\n• IP: <code>%s</code>%b\n• Учётные данные: скопированы из <b>%s</b> (скрыты)" "$IF" "$NAME" "$SRV" "$ADDR" "$EXTRA" "${SRC_DESC:-$SRC_IF}"
+  else
+    printf "✅ Создано <b>%s (%s)</b> (<code>%s</code>)%b\n• Учётные данные: скопированы из <b>%s</b> (скрыты)\nПроверьте статус в <b>🌐 VPN</b>." "$IF" "$NAME" "$SRV" "$EXTRA" "${SRC_DESC:-$SRC_IF}"
+  fi
+}
+
+send_vpn_step3() {
+  CHAT_ID="$1"; SRV="$2"; VTYPE="$3"
+  BTNS=$(ndmc -c "show running-config" 2>/dev/null | awk -v vt="$VTYPE" '
+    /^interface (L2TP|PPTP|SSTP)[0-9]+$/ {iface=$2; desc=""; usr=""; pass=""; psk=""; next}
+    iface != "" && /^[[:space:]]*description / {sub(/^[[:space:]]*description /, ""); desc=$0; next}
+    iface != "" && /^[[:space:]]*authentication identity / {usr=$3; next}
+    iface != "" && /^[[:space:]]*authentication password / {pass=$0; next}
+    iface != "" && /^[[:space:]]*ipsec preshared-key / {psk=$0; next}
+    iface != "" && /^!/ {
+      if (usr != "" && pass != "") {
+        key = (vt == "L2TP" ? (usr "|" pass "|" psk) : (usr "|" pass))
+        if (!(key in seen)) {
+          seen[key] = 1
+          lbl = (desc != "" ? desc : iface)
+          if (vt == "L2TP") tag = (psk != "" ? "L2TP/IPsec" : "L2TP")
+          else tag = vt
+          print "🔑 Как у " lbl " (" tag ")|vpncopy:" iface
+        }
+      }
+      iface=""
+    }
+  ' | head -n 6)
+  STEPS="4"; [ "$VTYPE" = "L2TP" ] && STEPS="5"
+  if [ -n "$BTNS" ]; then
+    KB_JSON=$(printf "%s\n" "$BTNS" | jq -Rn '{inline_keyboard: [inputs | split("|") | [{text: .[0], callback_data: .[1]}]]}' 2>/dev/null || echo '{"inline_keyboard":[]}')
+    send_msg "$CHAT_ID" "➕ <b>Шаг 3/${STEPS} — Учётные данные (${VTYPE})</b>\nСервер: <code>${SRV}</code>\n\nНажмите кнопку ниже, чтобы <b>взять данные из существующего подключения</b> (в чате они не покажутся),\nили просто напишите новый <b>логин</b> вручную:" "$KB_JSON"
+  else
+    send_msg "$CHAT_ID" "➕ <b>Шаг 3/${STEPS} — Логин (${VTYPE})</b>\nСервер: <code>${SRV}</code>\n\nВведите <b>логин</b>:" "$CANCEL_KB"
   fi
 }
 
@@ -681,7 +970,60 @@ while true; do
               hr:del)   echo "hr_del" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите домен"; send_msg "$CB_CHAT" "🗑 Напишите домен для удаления:" ;;
               hr:reload) answer_cb "$CB_ID" "🔄 Перезапускаю..."; /opt/etc/init.d/S99hrneo restart >/dev/null 2>&1 || true; sleep 3; send_hydra_menu "$CB_CHAT" ;;
               wg:add)   echo "wg_add" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите имя"; send_msg "$CB_CHAT" "📱 Напишите имя профиля латиницей (например: <code>Phone</code>):" ;;
-              vpn:addl2tp) echo "vpn_addl2tp" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите данные"; send_msg "$CB_CHAT" "➕ Напишите одной строкой:\n<code>Название сервер логин пароль [PSK]</code>" ;;
+              vpn:add:*)
+                VTYPE="${CB_DATA#vpn:add:}"
+                rm -f /tmp/tgbot_vpnwiz_*
+                printf "%s" "$VTYPE" > /tmp/tgbot_vpnwiz_type
+                echo "vpn_1" > "$AWAIT_FILE"
+                STEPS="4"; LBL="$VTYPE"
+                [ "$VTYPE" = "L2TP" ] && { STEPS="5"; LBL="L2TP/IPsec"; }
+                [ "$VTYPE" = "PPTP" ] && LBL="PPTP (MPPE 40/128)"
+                answer_cb "$CB_ID" "Шаг 1/${STEPS}"
+                send_msg "$CB_CHAT" "➕ <b>Новое подключение ${LBL} (шаг 1/${STEPS})</b>\n\nВведите <b>название</b> (например: <code>DE-1</code> или <code>NL-1</code>):" "$CANCEL_KB"
+                ;;
+              vpncopy:*)
+                SRC_IF="${CB_DATA#vpncopy:}"
+                L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                L_NAME="$(cat /tmp/tgbot_vpnwiz_name 2>/dev/null || true)"
+                L_SRV="$(cat /tmp/tgbot_vpnwiz_srv 2>/dev/null || true)"
+                rm -f "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*
+                if [ -z "$L_NAME" ] || [ -z "$L_SRV" ]; then
+                  answer_cb "$CB_ID" "Сессия истекла"
+                  send_msg "$CB_CHAT" "⚠️ Сначала выберите тип подключения в меню <b>🌐 VPN</b>."
+                else
+                  answer_cb "$CB_ID" "⏳ Создаю ${L_NAME}..."
+                  send_msg "$CB_CHAT" "⏳ Создаю и подключаю <b>${L_TYPE} (${L_NAME})</b> (данные копируются внутри роутера)..."
+                  RES="$(cmd_add_vpn_from "$L_TYPE" "$L_NAME" "$L_SRV" "$SRC_IF")"
+                  send_msg "$CB_CHAT" "$RES"
+                fi
+                ;;
+              vpnmain:*)
+                IF="${CB_DATA#vpnmain:}"
+                answer_cb "$CB_ID" "Выберите политику"
+                send_vpn_policy_picker "$CB_CHAT" "$IF"
+                ;;
+              vpnpol:*)
+                REST="${CB_DATA#vpnpol:}"
+                IF="${REST%:*}"
+                POL="${REST##*:}"
+                TDESC="$(get_iface_desc "$IF")"
+                [ "$IF" = "ISP" ] && TDESC="Ethernet"
+                if [ "$POL" = "DEFAULT" ]; then
+                  if [ "$IF" = "ISP" ]; then PLBL="Политика по умолчанию (1-е место)"
+                  else PLBL="Политика по умолчанию (2-е место после Ethernet)"; fi
+                else
+                  PLBL="политика ${POL} (1-е место)"
+                fi
+                answer_cb "$CB_ID" "⭐ ${TDESC:-$IF} → ${POL}"
+                make_vpn_primary "$IF" "$POL"
+                sleep 2
+                send_msg "$CB_CHAT" "⭐ <b>${IF} (${TDESC:-$IF})</b> установлен: <b>${PLBL}</b>!"
+                send_vpn_menu "$CB_CHAT"
+                ;;
+              vpn:back)
+                answer_cb "$CB_ID" ""
+                send_vpn_menu "$CB_CHAT"
+                ;;
               wol:*)
                 MAC="${CB_DATA#wol:}"
                 ndmc -c "ip hotspot wake ${MAC}" >/dev/null 2>&1 || true
@@ -733,8 +1075,8 @@ while true; do
         if [ -f "$AWAIT_FILE" ]; then
           AWAIT_MODE="$(cat "$AWAIT_FILE")"
           case "$TEXT" in
-            /*|*"Статус"|*"HydraRoute"|*"VPN"|*"Политики"|*"WireGuard"|*"Устройства"|*"Скорость"|*"Wake-on-LAN"|*"Перезагрузка"|*"Отмена")
-              rm -f "$AWAIT_FILE"
+            "❌ Отмена"|"📊 Статус"|"🐉 HydraRoute"|"🌐 VPN"|"🔀 Политики"|"📱 WireGuard"|"🏠 Устройства"|"🚀 Скорость"|"⚡ Wake-on-LAN"|"📋 Журнал"|"🔄 Перезагрузка"|"/start"|"/menu"|"/help"|"/cancel")
+              rm -f "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*
               ;;
             *)
               rm -f "$AWAIT_FILE"
@@ -743,7 +1085,61 @@ while true; do
                 hr_add)   set -- $TEXT; send_msg "$CHAT_ID" "$(cmd_add_domain "${1:-}" "${2:-}")"; continue ;;
                 hr_del)   send_msg "$CHAT_ID" "$(cmd_del_domain "$TEXT")"; continue ;;
                 wg_add)   cmd_add_wg "$CHAT_ID" "$TEXT"; continue ;;
-                vpn_addl2tp) set -- $TEXT; send_msg "$CHAT_ID" "$(cmd_add_l2tp "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")"; continue ;;
+                vpn_1)
+                  L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                  STEPS="4"; [ "$L_TYPE" = "L2TP" ] && STEPS="5"
+                  printf "%s" "$TEXT" > /tmp/tgbot_vpnwiz_name
+                  echo "vpn_2" > "$AWAIT_FILE"
+                  send_msg "$CHAT_ID" "➕ <b>Шаг 2/${STEPS} — Сервер (${L_TYPE})</b>\nНазвание: <code>${TEXT}</code>\n\nВведите <b>адрес сервера</b> (домен или IP):" "$CANCEL_KB"
+                  continue
+                  ;;
+                vpn_2)
+                  L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                  printf "%s" "$TEXT" > /tmp/tgbot_vpnwiz_srv
+                  echo "vpn_3" > "$AWAIT_FILE"
+                  send_vpn_step3 "$CHAT_ID" "$TEXT" "$L_TYPE"
+                  continue
+                  ;;
+                vpn_3)
+                  L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                  STEPS="4"; [ "$L_TYPE" = "L2TP" ] && STEPS="5"
+                  printf "%s" "$TEXT" > /tmp/tgbot_vpnwiz_user
+                  echo "vpn_4" > "$AWAIT_FILE"
+                  send_msg "$CHAT_ID" "➕ <b>Шаг 4/${STEPS} — Пароль (${L_TYPE})</b>\n✅ Логин принят.\n\nВведите <b>пароль</b>:" "$CANCEL_KB"
+                  continue
+                  ;;
+                vpn_4)
+                  L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                  if [ "$L_TYPE" = "L2TP" ]; then
+                    printf "%s" "$TEXT" > /tmp/tgbot_vpnwiz_pass
+                    echo "vpn_5" > "$AWAIT_FILE"
+                    send_msg "$CHAT_ID" "➕ <b>Шаг 5/5 — IPsec-ключ (PSK)</b>\n✅ Пароль принят.\n\nВведите <b>ключ IPsec</b> (или отправьте <code>-</code> для обычного L2TP без IPsec):" "$CANCEL_KB"
+                  else
+                    L_NAME="$(cat /tmp/tgbot_vpnwiz_name 2>/dev/null || true)"
+                    L_SRV="$(cat /tmp/tgbot_vpnwiz_srv 2>/dev/null || true)"
+                    L_USER="$(cat /tmp/tgbot_vpnwiz_user 2>/dev/null || true)"
+                    L_PASS="$TEXT"
+                    rm -f /tmp/tgbot_vpnwiz_*
+                    send_msg "$CHAT_ID" "⏳ Создаю и подключаю <b>${L_TYPE} (${L_NAME})</b>..."
+                    RES="$(cmd_add_vpn "$L_TYPE" "$L_NAME" "$L_SRV" "$L_USER" "$L_PASS" "")"
+                    send_msg "$CHAT_ID" "$RES"
+                  fi
+                  continue
+                  ;;
+                vpn_5)
+                  L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
+                  L_NAME="$(cat /tmp/tgbot_vpnwiz_name 2>/dev/null || true)"
+                  L_SRV="$(cat /tmp/tgbot_vpnwiz_srv 2>/dev/null || true)"
+                  L_USER="$(cat /tmp/tgbot_vpnwiz_user 2>/dev/null || true)"
+                  L_PASS="$(cat /tmp/tgbot_vpnwiz_pass 2>/dev/null || true)"
+                  L_PSK="$TEXT"
+                  [ "$L_PSK" = "-" ] || [ "$L_PSK" = "нет" ] || [ "$L_PSK" = "без" ] && L_PSK=""
+                  rm -f /tmp/tgbot_vpnwiz_*
+                  send_msg "$CHAT_ID" "⏳ Создаю и подключаю <b>${L_TYPE} (${L_NAME})</b>..."
+                  RES="$(cmd_add_vpn "$L_TYPE" "$L_NAME" "$L_SRV" "$L_USER" "$L_PASS" "$L_PSK")"
+                  send_msg "$CHAT_ID" "$RES"
+                  continue
+                  ;;
               esac
               ;;
           esac
@@ -752,18 +1148,29 @@ while true; do
         case "$TEXT" in
           "/start"|"/menu"|"/help") send_msg "$CHAT_ID" "🤖 <b>Панель управления роутером</b>\nИспользуйте кнопки меню ниже." ;;
           *"Статус"|"/status") send_msg "$CHAT_ID" "$(cmd_status)" ;;
+          *"Журнал"|"/log") send_msg "$CHAT_ID" "$(cmd_log)" ;;
           *"HydraRoute"|"/hydra") send_hydra_menu "$CHAT_ID" ;;
           *"VPN"|"/vpn") send_vpn_menu "$CHAT_ID" ;;
           *"Политики"|"/policies") send_policies_devices_menu "$CHAT_ID" ;;
           *"WireGuard"|"/wg") send_wg_menu "$CHAT_ID" ;;
           *"Устройства"|"/devices") send_msg "$CHAT_ID" "$(cmd_devices)" ;;
           *"Скорость"|"/speed")
-            send_msg "$CHAT_ID" "⏳ Замеряю скорость всех активных каналов (~5–10 сек)..."
+            send_msg "$CHAT_ID" "⏳ Замеряю скорость всех активных каналов (Google + Яндекс CDN)..."
             RES="$(cmd_speed)"
             send_msg "$CHAT_ID" "$RES"
             ;;
           *"Wake-on-LAN"|"/wol") send_wol_menu "$CHAT_ID" ;;
-          /addl2tp*) set -- $TEXT; shift; send_msg "$CHAT_ID" "$(cmd_add_l2tp "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")" ;;
+          /addl2tp*)
+            set -- $TEXT; shift
+            if [ -z "${1:-}" ]; then
+              rm -f /tmp/tgbot_vpnwiz_*
+              printf "L2TP" > /tmp/tgbot_vpnwiz_type
+              echo "vpn_1" > "$AWAIT_FILE"
+              send_msg "$CHAT_ID" "➕ <b>Новое подключение L2TP/IPsec (шаг 1/5)</b>\n\nВведите <b>название</b>:" "$CANCEL_KB"
+            else
+              send_msg "$CHAT_ID" "$(cmd_add_l2tp "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")"
+            fi
+            ;;
           *"Перезагрузка"|"/reboot")
             touch "$REBOOT_FLAG"
             send_msg "$CHAT_ID" "⚠️ Точно перезагрузить роутер?" '{"keyboard":[["✅ Да, перезагрузить","❌ Отмена"]],"resize_keyboard":true}'
@@ -776,7 +1183,7 @@ while true; do
               ndmc -c "system reboot" >/dev/null 2>&1
             fi
             ;;
-          *"Отмена") rm -f "$REBOOT_FLAG"; send_msg "$CHAT_ID" "Отменено." ;;
+          *"Отмена") rm -f "$REBOOT_FLAG" "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*; send_msg "$CHAT_ID" "Отменено." ;;
           *) send_msg "$CHAT_ID" "Используйте кнопки меню ниже." ;;
         esac
       done
