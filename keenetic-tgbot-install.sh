@@ -86,6 +86,7 @@ export PATH="/opt/bin:/opt/sbin:/sbin:/bin:/usr/sbin:/usr/bin"
 API="https://api.telegram.org/bot${BOT_TOKEN}"
 OFFSET_FILE="/tmp/tgbot_offset"
 KNOWN_MACS="/tmp/tgbot_known_macs"
+VPN_STATE_FILE="/tmp/tgbot_vpn_states"
 AWAIT_FILE="/tmp/tgbot_await"
 REBOOT_FLAG="/tmp/tgbot_reboot_confirm"
 ACTIVE_IF_FILE="/tmp/tgbot_api_if"
@@ -897,6 +898,36 @@ send_vpn_step3() {
   fi
 }
 
+check_vpn_health() {
+  NEW_FILE="/tmp/tgbot_vpn_states.new"
+  : > "$NEW_FILE"
+  VPNS="$(get_all_vpn_ifaces)"
+  [ -z "$VPNS" ] && { rm -f "$NEW_FILE"; return; }
+  echo "$VPNS" > /tmp/tgbot_vh_tmp
+  while IFS='|' read -r IF DESC STATE CONN ADDR; do
+    [ -z "$IF" ] && continue
+    echo "${IF}|${STATE}|${CONN}" >> "$NEW_FILE"
+    if [ -f "$VPN_STATE_FILE" ]; then
+      PREV=$(grep "^${IF}|" "$VPN_STATE_FILE" 2>/dev/null | head -n 1 || true)
+      if [ -n "$PREV" ]; then
+        P_STATE=$(echo "$PREV" | cut -d'|' -f2)
+        P_CONN=$(echo "$PREV" | cut -d'|' -f3)
+        if [ "$STATE" = "up" ] && [ "$CONN" != "yes" ] && [ "$P_CONN" = "yes" ]; then
+          for u in $ALLOWED_USERS; do
+            send_msg "$u" "🔴 <b>VPN отвалился!</b>\n• Туннель: <b>${IF} (${DESC})</b>\n• Статус: включён, но нет соединения."
+          done
+        elif [ "$STATE" = "up" ] && [ "$CONN" = "yes" ] && [ "$P_STATE" = "up" ] && [ "$P_CONN" != "yes" ]; then
+          for u in $ALLOWED_USERS; do
+            send_msg "$u" "🟢 <b>VPN восстановился!</b>\n• Туннель: <b>${IF} (${DESC})</b>\n• IP: <code>${ADDR}</code>"
+          done
+        fi
+      fi
+    fi
+  done < /tmp/tgbot_vh_tmp
+  rm -f /tmp/tgbot_vh_tmp
+  mv "$NEW_FILE" "$VPN_STATE_FILE"
+}
+
 check_new_devices() {
   CUR=$(ndmc -c "show ip hotspot" 2>/dev/null | awk '
     /^\s*mac:/ {mac=$2; ip=""; name=""; host=""}
@@ -929,6 +960,7 @@ check_new_devices() {
 # Initial transport detection & startup
 pick_tg_if >/dev/null
 check_new_devices
+check_vpn_health
 
 LAST_ID=$(cat "$OFFSET_FILE" 2>/dev/null || echo 0)
 if [ "$LAST_ID" = "0" ]; then
@@ -1196,6 +1228,7 @@ while true; do
   NOW=$(date +%s)
   if [ $((NOW - LAST_BG_CHECK)) -ge "$BG_INTERVAL" ]; then
     check_new_devices
+    check_vpn_health
     LAST_BG_CHECK="$NOW"
   fi
 done
