@@ -96,6 +96,34 @@ has_hydra() {
   [ -x /opt/bin/hrneo ] || [ -f /opt/etc/HydraRoute/domain.conf ]
 }
 
+has_wdtt() {
+  [ -x /opt/bin/wdtt-server ] || [ -f /opt/etc/wdtt/passwords.json ]
+}
+
+detect_wdtt_bin_name() {
+  ARCH_INFO=""
+  command -v opkg >/dev/null 2>&1 && ARCH_INFO="$(opkg print-architecture 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+  ARCH_INFO="$ARCH_INFO $(uname -m 2>/dev/null)"
+  case "$ARCH_INFO" in
+    *mipsel*|*mipsle*) printf '%s' "wdtt-server-entware-mipsel-softfloat" ;;
+    *mips*) printf '%s' "wdtt-server-entware-mips-softfloat" ;;
+    *aarch64*|*arm64*) printf '%s' "wdtt-server-entware-arm64" ;;
+    *armv7*|*armv7l*) printf '%s' "wdtt-server-entware-armv7" ;;
+    *armv5*) printf '%s' "wdtt-server-entware-armv5" ;;
+    *x64*|*x86_64*|*amd64*) printf '%s' "wdtt-server-entware-x64" ;;
+    *x86*|*i386*|*i486*|*i586*|*i686*) printf '%s' "wdtt-server-entware-x86" ;;
+    *) printf '' ;;
+  esac
+}
+
+gh_curl() {
+  RES=$(curl -4 -s --max-time 12 -H "User-Agent: wdtt-updater" "$@" 2>/dev/null || true)
+  if [ -z "$RES" ]; then
+    RES=$(tg_curl -4 --max-time 12 -H "User-Agent: wdtt-updater" "$@" 2>/dev/null || true)
+  fi
+  printf "%s" "$RES"
+}
+
 get_isp_if() {
   ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }
@@ -147,8 +175,12 @@ tg_curl() {
 CANCEL_KB='{"keyboard":[["❌ Отмена"]],"resize_keyboard":true}'
 
 main_keyboard() {
-  if has_hydra; then
+  if has_hydra && has_wdtt; then
+    echo '{"keyboard":[["📊 Статус","🐉 HydraRoute"],["🌐 VPN","🔀 Политики"],["📱 WireGuard","🛡 qWDTT"],["🏠 Устройства","🚀 Скорость"],["⚡ Wake-on-LAN","📋 Журнал"],["🔄 Перезагрузка"]],"resize_keyboard":true}'
+  elif has_hydra; then
     echo '{"keyboard":[["📊 Статус","🐉 HydraRoute"],["🌐 VPN","🔀 Политики"],["📱 WireGuard","🏠 Устройства"],["🚀 Скорость","⚡ Wake-on-LAN"],["📋 Журнал","🔄 Перезагрузка"]],"resize_keyboard":true}'
+  elif has_wdtt; then
+    echo '{"keyboard":[["📊 Статус","🌐 VPN"],["🔀 Политики","📱 WireGuard"],["🛡 qWDTT","🏠 Устройства"],["🚀 Скорость","⚡ Wake-on-LAN"],["📋 Журнал","🔄 Перезагрузка"]],"resize_keyboard":true}'
   else
     echo '{"keyboard":[["📊 Статус","🌐 VPN"],["🔀 Политики","📱 WireGuard"],["🏠 Устройства","🚀 Скорость"],["⚡ Wake-on-LAN","📋 Журнал"],["🔄 Перезагрузка"]],"resize_keyboard":true}'
   fi
@@ -274,6 +306,11 @@ cmd_status() {
     HRW=$(pidof hrweb >/dev/null 2>&1 && echo "✅ работает" || echo "❌ остановлен")
     printf "• <b>HydraRoute Neo:</b> %s\n" "$HRN"
     printf "• <b>HRweb (:2000):</b> %s\n" "$HRW"
+  fi
+  if has_wdtt; then
+    WDTT=$(pidof wdtt-server >/dev/null 2>&1 && echo "✅ работает" || echo "❌ остановлен")
+    WPORT=$(grep '^WDTT_DTLS_PORT=' /opt/etc/wdtt/wdtt.env 2>/dev/null | cut -d"'" -f2 | cut -d'"' -f2)
+    printf "• <b>WDTT-сервер (:%s):</b> %s\n" "${WPORT:-56000}" "$WDTT"
   fi
 }
 
@@ -526,6 +563,167 @@ send_wg_menu() {
     KB='{"inline_keyboard":[]}'
   fi
   send_msg "$CHAT_ID" "$(printf "%b%s" "$OUT" "${PEERS:-Нет настроенных пиров}")" "$KB"
+}
+
+send_wdtt_menu() {
+  CHAT_ID="$1"
+  if ! has_wdtt; then
+    send_msg "$CHAT_ID" "🛡 <b>qWDTT Сервер</b>\n\nНа роутере не обнаружен установленный WDTT-сервер."
+    return
+  fi
+  WPID=$(pidof wdtt-server 2>/dev/null | awk '{print $1}')
+  if [ -n "$WPID" ]; then
+    RSS=$(awk '/VmRSS:/ {printf "%.1f МБ", $2/1024}' "/proc/$WPID/status" 2>/dev/null || echo "—")
+    WSTATE="✅ работает (RAM: ${RSS})"
+  else
+    WSTATE="❌ остановлен"
+  fi
+  CUR_VER=$(cat /opt/etc/wdtt/version 2>/dev/null || echo "неизвестна")
+  WPORT=$(grep '^WDTT_DTLS_PORT=' /opt/etc/wdtt/wdtt.env 2>/dev/null | cut -d"'" -f2 | cut -d'"' -f2)
+  WDNS=$(grep '^WDTT_SERVER_ARGS=' /opt/etc/wdtt/wdtt.env 2>/dev/null | sed -n 's/.*-dns \([^ '\''"]*\).*/\1/p')
+  WIF=$(grep '^WDTT_IFACE=' /opt/etc/wdtt/wdtt.env 2>/dev/null | cut -d"'" -f2 | cut -d'"' -f2)
+  WIF="${WIF:-wdtt0}"
+  [ -S "/var/run/wireguard/${WIF}.sock" ] && [ -d /opt/var/run/wireguard ] && ln -sf "/var/run/wireguard/${WIF}.sock" "/opt/var/run/wireguard/${WIF}.sock" 2>/dev/null || true
+  WG_DUMP=$(wg show "$WIF" dump 2>/dev/null | tail -n +2 || true)
+  NOW=$(date +%s)
+  TOTAL=0
+  ACTIVE=0
+  LIST=""
+  if [ -f /opt/etc/wdtt/passwords.json ]; then
+    DEVS=$(jq -r '.devices // {} | to_entries[] | "\(.value.ip // "")|\(.key)"' /opt/etc/wdtt/passwords.json 2>/dev/null || true)
+    if [ -n "$DEVS" ]; then
+      echo "$DEVS" > /tmp/tgbot_wdtt_devs
+      while IFS='|' read -r DIP DID; do
+        [ -z "$DIP" ] && continue
+        TOTAL=$((TOTAL + 1))
+        SHORT_ID=$(echo "$DID" | cut -c1-8)
+        if [ -n "$WG_DUMP" ]; then
+          LINE=$(echo "$WG_DUMP" | awk -v ip="${DIP}/32" '$4 == ip {print $5 "|" $6 "|" $7; exit}')
+          HS=$(echo "$LINE" | cut -d'|' -f1)
+          RX=$(echo "$LINE" | cut -d'|' -f2)
+          TX=$(echo "$LINE" | cut -d'|' -f3)
+          HS="${HS:-0}"; RX="${RX:-0}"; TX="${TX:-0}"
+          TRAF=$(awk -v r="$RX" -v t="$TX" 'BEGIN {printf "↓%.1f МБ ↑%.1f МБ", t/1048576, r/1048576}')
+          if [ "$HS" -gt 0 ]; then
+            DIFF=$((NOW - HS))
+            [ "$DIFF" -lt 0 ] && DIFF=0
+            if [ "$DIFF" -lt 180 ]; then
+              ACTIVE=$((ACTIVE + 1))
+              LIST="${LIST}🟢 <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — <b>онлайн</b> (${DIFF}с назад)\n    ${TRAF}\n"
+            elif [ "$DIFF" -lt 3600 ]; then
+              MINS=$((DIFF / 60))
+              LIST="${LIST}🟡 <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — был ${MINS}м назад\n    ${TRAF}\n"
+            elif [ "$DIFF" -lt 86400 ]; then
+              HRS=$((DIFF / 3600))
+              LIST="${LIST}⚪ <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — был ${HRS}ч назад\n    ${TRAF}\n"
+            else
+              LIST="${LIST}⚪ <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — неактивен\n"
+            fi
+          else
+            LIST="${LIST}⚪ <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — не подключался\n"
+          fi
+        else
+          SESS=$(grep -c "src=${DIP} " /proc/net/nf_conntrack 2>/dev/null || echo 0)
+          if [ "${SESS:-0}" -gt 0 ]; then
+            ACTIVE=$((ACTIVE + 1))
+            LIST="${LIST}🟢 <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — <b>активен</b> (${SESS} соед.)\n"
+          else
+            LIST="${LIST}⚪ <code>${DIP}</code> (<code>${SHORT_ID}…</code>) — неактивен\n"
+          fi
+        fi
+      done < /tmp/tgbot_wdtt_devs
+      rm -f /tmp/tgbot_wdtt_devs
+    fi
+  fi
+  OUT="🛡 <b>qWDTT Сервер (${CUR_VER})</b>\n\n"
+  OUT="${OUT}• Статус: <b>${WSTATE}</b>\n"
+  OUT="${OUT}• Порт: <code>${WPORT:-56000}/udp</code> | DNS: <code>${WDNS:-1.1.1.1}</code>\n"
+  OUT="${OUT}• Пользователи: <b>${ACTIVE} онлайн / ${TOTAL} всего</b>\n\n"
+  if [ -n "$LIST" ]; then
+    OUT="${OUT}${LIST}"
+  else
+    OUT="${OUT}<i>Пока нет зарегистрированных устройств.</i>\n"
+  fi
+  KB='{"inline_keyboard":[[{"text":"🔍 Проверить обновление","callback_data":"wdtt:check"},{"text":"⬆️ Обновить сервер","callback_data":"wdtt:update"}],[{"text":"🔄 Перезапустить WDTT","callback_data":"wdtt:restart"},{"text":"🔄 Обновить список","callback_data":"wdtt:refresh"}]]}'
+  send_msg "$CHAT_ID" "$(printf "%b" "$OUT")" "$KB"
+}
+
+cmd_wdtt_check() {
+  CUR_VER=$(cat /opt/etc/wdtt/version 2>/dev/null || echo "неизвестна")
+  REL_JSON=$(gh_curl "https://api.github.com/repos/kkvoru/wdtt-server-entware/releases/latest")
+  NEW_VER=$(echo "$REL_JSON" | jq -r '.tag_name // empty' 2>/dev/null || true)
+  if [ -z "$NEW_VER" ]; then
+    printf "❌ Не удалось связаться с GitHub Releases. Попробуйте позже."
+    return
+  fi
+  if [ "$NEW_VER" = "$CUR_VER" ]; then
+    printf "✅ <b>WDTT актуален!</b>\n• Установлена последняя версия: <code>%s</code>" "$CUR_VER"
+  else
+    PUB_DATE=$(echo "$REL_JSON" | jq -r '.published_at // ""' 2>/dev/null | cut -d'T' -f1)
+    printf "🆕 <b>Доступно обновление WDTT!</b>\n• Установлена: <code>%s</code>\n• Новая версия: <code>%s</code> (%s)\n\nНажмите <b>«⬆️ Обновить сервер»</b> в меню <b>🛡 qWDTT</b>." "$CUR_VER" "$NEW_VER" "${PUB_DATE:-—}"
+  fi
+}
+
+cmd_wdtt_update() {
+  BIN_NAME="$(detect_wdtt_bin_name)"
+  if [ -z "$BIN_NAME" ]; then
+    printf "❌ Не удалось определить архитектуру роутера для обновления WDTT."
+    return
+  fi
+  CUR_VER=$(cat /opt/etc/wdtt/version 2>/dev/null || echo "неизвестна")
+  REL_JSON=$(gh_curl "https://api.github.com/repos/kkvoru/wdtt-server-entware/releases/latest")
+  NEW_VER=$(echo "$REL_JSON" | jq -r '.tag_name // empty' 2>/dev/null || true)
+  if [ -z "$NEW_VER" ]; then
+    printf "❌ Не удалось получить данные о релизе с GitHub."
+    return
+  fi
+  if [ "$NEW_VER" = "$CUR_VER" ]; then
+    printf "✅ Уже установлена последняя версия <code>%s</code>. Обновление не требуется." "$CUR_VER"
+    return
+  fi
+  BIN_URL="https://github.com/kkvoru/wdtt-server-entware/releases/download/${NEW_VER}/${BIN_NAME}"
+  SUM_URL="https://github.com/kkvoru/wdtt-server-entware/releases/download/${NEW_VER}/SHA256SUMS.txt"
+  TMPD="/tmp/wdtt_upd"
+  rm -rf "$TMPD"
+  mkdir -p "$TMPD"
+  if ! curl -4 -fL -s --max-time 60 -o "${TMPD}/wdtt-server" "$BIN_URL" 2>/dev/null; then
+    if ! tg_curl -4 -fL --max-time 60 -o "${TMPD}/wdtt-server" "$BIN_URL" 2>/dev/null; then
+      rm -rf "$TMPD"
+      printf "❌ Не удалось скачать <code>%s</code> (%s)." "$BIN_NAME" "$NEW_VER"
+      return
+    fi
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    if curl -4 -fL -s --max-time 15 -o "${TMPD}/SHA256SUMS.txt" "$SUM_URL" 2>/dev/null || tg_curl -4 -fL --max-time 15 -o "${TMPD}/SHA256SUMS.txt" "$SUM_URL" 2>/dev/null; then
+      EXP=$(awk -v b="$BIN_NAME" '$2 == b || $2 == "*" b {print tolower($1); exit}' "${TMPD}/SHA256SUMS.txt")
+      ACT=$(sha256sum "${TMPD}/wdtt-server" | awk '{print tolower($1)}')
+      if [ -n "$EXP" ] && [ "$EXP" != "$ACT" ]; then
+        rm -rf "$TMPD"
+        printf "❌ Ошибка проверки SHA256! Обновление отменено ради безопасности."
+        return
+      fi
+    fi
+  fi
+  chmod 0755 "${TMPD}/wdtt-server"
+  WDTT_INIT="/opt/etc/init.d/S99wdtt"
+  [ -f /opt/bin/wdtt-server ] && cp /opt/bin/wdtt-server "${TMPD}/wdtt-server.bak"
+  [ -x "$WDTT_INIT" ] && "$WDTT_INIT" stop >/dev/null 2>&1 || true
+  sleep 1
+  cp "${TMPD}/wdtt-server" /opt/bin/wdtt-server
+  chmod 0755 /opt/bin/wdtt-server
+  [ -x "$WDTT_INIT" ] && "$WDTT_INIT" start >/dev/null 2>&1 || true
+  sleep 3
+  if [ -x "$WDTT_INIT" ] && "$WDTT_INIT" status >/dev/null 2>&1; then
+    mkdir -p /opt/etc/wdtt
+    printf "%s" "$NEW_VER" > /opt/etc/wdtt/version
+    rm -rf "$TMPD"
+    printf "✅ <b>WDTT-сервер обновлён!</b>\n• Было: <code>%s</code> → Стало: <code>%s</code>\n• Конфиг, пароли и устройства сохранены." "$CUR_VER" "$NEW_VER"
+  else
+    [ -f "${TMPD}/wdtt-server.bak" ] && cp "${TMPD}/wdtt-server.bak" /opt/bin/wdtt-server && chmod 0755 /opt/bin/wdtt-server
+    [ -x "$WDTT_INIT" ] && "$WDTT_INIT" start >/dev/null 2>&1 || true
+    rm -rf "$TMPD"
+    printf "⚠️ Новая версия <code>%s</code> не запустилась — выполнен автоматический откат на <code>%s</code>." "$NEW_VER" "$CUR_VER"
+  fi
 }
 
 cmd_add_wg() {
@@ -1002,6 +1200,20 @@ while true; do
               hr:del)   echo "hr_del" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите домен"; send_msg "$CB_CHAT" "🗑 Напишите домен для удаления:" ;;
               hr:reload) answer_cb "$CB_ID" "🔄 Перезапускаю..."; /opt/etc/init.d/S99hrneo restart >/dev/null 2>&1 || true; sleep 3; send_hydra_menu "$CB_CHAT" ;;
               wg:add)   echo "wg_add" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите имя"; send_msg "$CB_CHAT" "📱 Напишите имя профиля латиницей (например: <code>Phone</code>):" ;;
+              wdtt:refresh) answer_cb "$CB_ID" "Обновлено"; send_wdtt_menu "$CB_CHAT" ;;
+              wdtt:check) answer_cb "$CB_ID" "Проверяю GitHub..."; send_msg "$CB_CHAT" "$(cmd_wdtt_check)" ;;
+              wdtt:update)
+                answer_cb "$CB_ID" "⏳ Обновляю..."
+                send_msg "$CB_CHAT" "⏳ Проверяю релиз на GitHub и обновляю WDTT-сервер..."
+                send_msg "$CB_CHAT" "$(cmd_wdtt_update)"
+                send_wdtt_menu "$CB_CHAT"
+                ;;
+              wdtt:restart)
+                answer_cb "$CB_ID" "🔄 Перезапускаю WDTT..."
+                /opt/etc/init.d/S99wdtt restart >/dev/null 2>&1 || true
+                sleep 2
+                send_wdtt_menu "$CB_CHAT"
+                ;;
               vpn:add:*)
                 VTYPE="${CB_DATA#vpn:add:}"
                 rm -f /tmp/tgbot_vpnwiz_*
@@ -1107,7 +1319,7 @@ while true; do
         if [ -f "$AWAIT_FILE" ]; then
           AWAIT_MODE="$(cat "$AWAIT_FILE")"
           case "$TEXT" in
-            "❌ Отмена"|"📊 Статус"|"🐉 HydraRoute"|"🌐 VPN"|"🔀 Политики"|"📱 WireGuard"|"🏠 Устройства"|"🚀 Скорость"|"⚡ Wake-on-LAN"|"📋 Журнал"|"🔄 Перезагрузка"|"/start"|"/menu"|"/help"|"/cancel")
+            "❌ Отмена"|"📊 Статус"|"🐉 HydraRoute"|"🌐 VPN"|"🔀 Политики"|"📱 WireGuard"|"🛡 qWDTT"|"🏠 Устройства"|"🚀 Скорость"|"⚡ Wake-on-LAN"|"📋 Журнал"|"🔄 Перезагрузка"|"/start"|"/menu"|"/help"|"/cancel")
               rm -f "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*
               ;;
             *)
@@ -1185,6 +1397,7 @@ while true; do
           *"VPN"|"/vpn") send_vpn_menu "$CHAT_ID" ;;
           *"Политики"|"/policies") send_policies_devices_menu "$CHAT_ID" ;;
           *"WireGuard"|"/wg") send_wg_menu "$CHAT_ID" ;;
+          *"qWDTT"|"/wdtt") send_wdtt_menu "$CHAT_ID" ;;
           *"Устройства"|"/devices") send_msg "$CHAT_ID" "$(cmd_devices)" ;;
           *"Скорость"|"/speed")
             send_msg "$CHAT_ID" "⏳ Замеряю скорость всех активных каналов (Google + Яндекс CDN)..."
