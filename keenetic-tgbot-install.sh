@@ -287,6 +287,74 @@ find_wg_server() {
   done
 }
 
+get_lan_ip() {
+  ip -o -4 addr show dev br0 2>/dev/null | awk '{print $4}' | cut -d'/' -f1
+}
+
+get_iperf_bin() {
+  if [ -x /usr/bin/iperf3 ]; then echo "/usr/bin/iperf3"
+  elif command -v iperf3 >/dev/null 2>&1; then command -v iperf3
+  else echo ""; fi
+}
+
+is_led_off() {
+  ndmc -c "show running-config" 2>/dev/null | grep -q "led power shutdown all"
+}
+
+get_led_sched_info() {
+  CFG=$(ndmc -c "show running-config" 2>/dev/null)
+  SNAME=$(echo "$CFG" | awk '/led power schedule / {print $4; exit}')
+  [ -z "$SNAME" ] && return
+  echo "$CFG" | awk -v sn="$SNAME" '
+    $0 == "schedule " sn {f=1; next}
+    f && /^!/ {exit}
+    f && /action stop/ {m1=$3; h1=$4}
+    f && /action start/ {m2=$3; h2=$4}
+    END { if (h1 != "" && h2 != "") printf "%02d:%02d–%02d:%02d", h1, m1, h2, m2 }
+  '
+}
+
+set_led_schedule() {
+  SPEC="$1"
+  T1="${SPEC%-*}"
+  T2="${SPEC#*-}"
+  H1="${T1%:*}"; M1="${T1#*:}"
+  H2="${T2%:*}"; M2="${T2#*:}"
+  case "$H1$M1$H2$M2" in
+    ''|*[!0-9]*) printf "❌ Формат: <code>ЧЧ:ММ-ЧЧ:ММ</code>\nПример: <code>23:00-08:00</code>"; return ;;
+  esac
+  H1=$(echo "$H1" | sed 's/^0*//'); [ -z "$H1" ] && H1=0
+  M1=$(echo "$M1" | sed 's/^0*//'); [ -z "$M1" ] && M1=0
+  H2=$(echo "$H2" | sed 's/^0*//'); [ -z "$H2" ] && H2=0
+  M2=$(echo "$M2" | sed 's/^0*//'); [ -z "$M2" ] && M2=0
+  if [ "$H1" -gt 23 ] || [ "$M1" -gt 59 ] || [ "$H2" -gt 23 ] || [ "$M2" -gt 59 ]; then
+    printf "❌ Некорректное время. Используйте <code>00:00–23:59</code>."
+    return
+  fi
+  ndmc -c "no schedule led_night" >/dev/null 2>&1 || true
+  ndmc -c "schedule led_night" >/dev/null 2>&1
+  ndmc -c "schedule led_night description LED_Night" >/dev/null 2>&1
+  ndmc -c "schedule led_night action stop ${M1} ${H1} *" >/dev/null 2>&1
+  ndmc -c "schedule led_night action start ${M2} ${H2} *" >/dev/null 2>&1
+  ndmc -c "system led power schedule led_night" >/dev/null 2>&1
+  ndmc -c "system configuration save" >/dev/null 2>&1
+  printf "✅ Расписание LED установлено: гасить с <b>%02d:%02d</b> до <b>%02d:%02d</b> каждый день." "$H1" "$M1" "$H2" "$M2"
+}
+
+send_led_sched_menu() {
+  CHAT_ID="$1"
+  CUR="$(get_led_sched_info)"
+  TXT="⏰ <b>Расписание LED-индикаторов</b>\n\n"
+  if [ -n "$CUR" ]; then
+    TXT="${TXT}Сейчас активно: <b>гасить ${CUR}</b>\n\n"
+  else
+    TXT="${TXT}Сейчас расписание: <b>выключено</b>\n\n"
+  fi
+  TXT="${TXT}Выберите готовый вариант или задайте своё время:"
+  KB='{"inline_keyboard":[[{"text":"🌙 22:00–07:00","callback_data":"ledsched:22:00-07:00"},{"text":"🌙 23:00–08:00","callback_data":"ledsched:23:00-08:00"}],[{"text":"🌙 00:00–08:00","callback_data":"ledsched:00:00-08:00"},{"text":"✏️ Своё время","callback_data":"ledsched:custom"}],[{"text":"❌ Отключить расписание","callback_data":"ledsched:off"},{"text":"⬅️ К статусу","callback_data":"st:refresh"}]]}'
+  send_msg "$CHAT_ID" "$(printf "%b" "$TXT")" "$KB"
+}
+
 cmd_status() {
   MODEL="$(get_router_model)"
   SYS=$(ndmc -c "show system" 2>/dev/null)
@@ -296,11 +364,24 @@ cmd_status() {
   UPM=$(( (${UPSEC:-0} % 3600) / 60 ))
   RAM=$(free -m | awk '/Mem:/ {printf "%d/%d МБ (свободно %d МБ)", $3, $2, $7}')
   DISK=$(df -h /opt | awk 'NR==2 {printf "%s/%s (%s, свободно %s)", $3, $2, $5, $4}')
+  LED_SCHED="$(get_led_sched_info)"
+  if [ -n "$LED_SCHED" ]; then
+    if is_led_off; then
+      LED_ST="🌙 выключены (расписание: ${LED_SCHED})"
+    else
+      LED_ST="💡 включены (расписание: ${LED_SCHED})"
+    fi
+  elif is_led_off; then
+    LED_ST="🌙 выключены"
+  else
+    LED_ST="💡 включены (без расписания)"
+  fi
   printf "📊 <b>%s — Статус</b>\n\n" "${MODEL:-Роутер}"
   printf "• <b>CPU:</b> %s%%\n" "${CPU:-0}"
   printf "• <b>RAM:</b> %s\n" "$RAM"
   printf "• <b>Диск (/opt):</b> %s\n" "$DISK"
   printf "• <b>Аптайм:</b> %dч %dм\n" "$UPH" "$UPM"
+  printf "• <b>LED-индикаторы:</b> %s\n" "$LED_ST"
   if has_hydra; then
     HRN=$(pidof hrneo >/dev/null 2>&1 && echo "✅ работает" || echo "❌ остановлен")
     HRW=$(pidof hrweb >/dev/null 2>&1 && echo "✅ работает" || echo "❌ остановлен")
@@ -312,6 +393,18 @@ cmd_status() {
     WPORT=$(grep '^WDTT_DTLS_PORT=' /opt/etc/wdtt/wdtt.env 2>/dev/null | cut -d"'" -f2 | cut -d'"' -f2)
     printf "• <b>WDTT-сервер (:%s):</b> %s\n" "${WPORT:-56000}" "$WDTT"
   fi
+}
+
+send_status_menu() {
+  CHAT_ID="$1"
+  TXT="$(cmd_status)"
+  if is_led_off; then
+    LED_BTN='{"text":"💡 Включить LED","callback_data":"led:on"}'
+  else
+    LED_BTN='{"text":"🌙 Выключить LED","callback_data":"led:off"}'
+  fi
+  KB="{\"inline_keyboard\":[[${LED_BTN},{\"text\":\"⏰ Расписание LED\",\"callback_data\":\"led:sched\"}],[{\"text\":\"🔄 Обновить статус\",\"callback_data\":\"st:refresh\"}]]}"
+  send_msg "$CHAT_ID" "$TXT" "$KB"
 }
 
 cmd_log() {
@@ -351,39 +444,120 @@ cmd_log() {
   '
 }
 
+cc_flag() {
+  case "$1" in
+    RU) echo "🇷🇺" ;; DE) echo "🇩🇪" ;; FI) echo "🇫🇮" ;; NL) echo "🇳🇱" ;;
+    US) echo "🇺🇸" ;; GB) echo "🇬🇧" ;; FR) echo "🇫🇷" ;; PL) echo "🇵🇱" ;;
+    SE) echo "🇸🇪" ;; NO) echo "🇳🇴" ;; CH) echo "🇨🇭" ;; AT) echo "🇦🇹" ;;
+    CZ) echo "🇨🇿" ;; EE) echo "🇪🇪" ;; LV) echo "🇱🇻" ;; LT) echo "🇱🇹" ;;
+    TR) echo "🇹🇷" ;; KZ) echo "🇰🇿" ;; SG) echo "🇸🇬" ;; JP) echo "🇯🇵" ;;
+    CA) echo "🇨🇦" ;; IT) echo "🇮🇹" ;; ES) echo "🇪🇸" ;; UA) echo "🇺🇦" ;;
+    *)  echo "🌐" ;;
+  esac
+}
+
+fetch_geo() {
+  F_DEV="$1"; F_OUT="$2"
+  RES=$(curl -4 -s --interface "$F_DEV" --connect-timeout 3 --max-time 5 "http://ip-api.com/json/?fields=status,query,countryCode,country,city,isp" 2>/dev/null || true)
+  if [ "$(echo "$RES" | jq -r '.status // empty' 2>/dev/null)" = "success" ]; then
+    printf "%s" "$RES" > "$F_OUT"
+    return
+  fi
+  RES2=$(curl -4 -s --interface "$F_DEV" --connect-timeout 3 --max-time 5 "https://ipinfo.io/json" 2>/dev/null || true)
+  if [ -n "$(echo "$RES2" | jq -r '.ip // empty' 2>/dev/null)" ]; then
+    echo "$RES2" | jq -c '{status:"success", query:.ip, countryCode:(.country // ""), country:(.country // ""), city:(.city // ""), isp:(.org // "")}' > "$F_OUT" 2>/dev/null || true
+  fi
+}
+
 send_vpn_menu() {
   CHAT_ID="$1"
-  OUT="🌐 <b>Подключения (Ethernet и VPN)</b>\n\n"
+  rm -f /tmp/tgbot_vgeo_*
+  ISPIF="$(get_isp_if)"
   ISP_INFO=$(ndmc -c "show interface ISP" 2>/dev/null || true)
   ISP_CONN=$(echo "$ISP_INFO" | awk -F': ' '/connected:/ {print $2; exit}')
-  ISP_ADDR=$(echo "$ISP_INFO" | awk -F': ' '/^\s*address:/ {print $2; exit}')
+  ISP_ADDR=$(echo "$ISP_INFO" | awk -F': ' '/^[[:space:]]*address:/ {print $2; exit}')
+
+  GEO_PIDS=""
+  if [ "$ISP_CONN" = "yes" ] && [ -n "$ISPIF" ]; then
+    fetch_geo "$ISPIF" /tmp/tgbot_vgeo_ISP &
+    GEO_PIDS="$GEO_PIDS $!"
+  fi
+
+  VPNS="$(get_all_vpn_ifaces)"
+  if [ -n "$VPNS" ]; then
+    echo "$VPNS" > /tmp/tgbot_vgeo_rows
+    while IFS='|' read -r IF DESC STATE CONN ADDR; do
+      [ "$CONN" != "yes" ] && continue
+      [ -z "$ADDR" ] && continue
+      DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$ADDR" '$4 == ip || index($4, ip "/")==1 {print $2; exit}')
+      if [ -n "$DEV" ]; then
+        fetch_geo "$DEV" "/tmp/tgbot_vgeo_${IF}" &
+        GEO_PIDS="$GEO_PIDS $!"
+      fi
+    done < /tmp/tgbot_vgeo_rows
+  fi
+
+  for p in $GEO_PIDS; do
+    wait "$p" 2>/dev/null || true
+  done
+
+  OUT="🌐 <b>Подключения (Ethernet и VPN)</b>\n\n"
   if [ "$ISP_CONN" = "yes" ]; then
-    OUT="${OUT}🟢 <b>ISP (Ethernet)</b> — ${ISP_ADDR}\n"
+    G_JSON=$(cat /tmp/tgbot_vgeo_ISP 2>/dev/null || true)
+    if [ "$(echo "$G_JSON" | jq -r '.status // empty' 2>/dev/null)" = "success" ]; then
+      G_IP=$(echo "$G_JSON" | jq -r '.query // ""')
+      G_CC=$(echo "$G_JSON" | jq -r '.countryCode // ""')
+      G_CN=$(echo "$G_JSON" | jq -r '.country // ""')
+      G_CT=$(echo "$G_JSON" | jq -r '.city // ""')
+      G_ISP=$(echo "$G_JSON" | jq -r '.isp // ""')
+      G_FL=$(cc_flag "$G_CC")
+      G_LOC="$G_CN"
+      [ -n "$G_CT" ] && G_LOC="${G_CN}, ${G_CT}"
+      OUT="${OUT}🟢 <b>ISP (Ethernet)</b> — ${G_FL} <code>${G_IP:-$ISP_ADDR}</code>\n    ${G_LOC}${G_ISP:+ · <i>${G_ISP}</i>}\n"
+    else
+      OUT="${OUT}🟢 <b>ISP (Ethernet)</b> — <code>${ISP_ADDR}</code>\n"
+    fi
   else
     OUT="${OUT}⚪ ISP (Ethernet) — не подключён\n"
   fi
 
-  VPNS="$(get_all_vpn_ifaces)"
   BTN_LINES=""
-  if [ -n "$VPNS" ]; then
-    echo "$VPNS" > /tmp/tgbot_vpn_tmp
+  FIRST_POL=$(get_all_policies | head -n 1 | cut -d'|' -f1)
+  FIRST_GW=""
+  [ -n "$FIRST_POL" ] && FIRST_GW="$(get_policy_gw "$FIRST_POL")"
+  if [ -n "$VPNS" ] && [ -f /tmp/tgbot_vgeo_rows ]; then
     while IFS='|' read -r IF DESC STATE CONN ADDR; do
       [ -z "$IF" ] && continue
+      STAR=""
+      [ -n "$FIRST_GW" ] && [ "$FIRST_GW" = "$IF" ] && STAR=" ⭐"
       if [ "$CONN" = "yes" ]; then
-        OUT="${OUT}🟢 <b>${IF} (${DESC})</b> — ${ADDR}\n"
+        G_JSON=$(cat "/tmp/tgbot_vgeo_${IF}" 2>/dev/null || true)
+        if [ "$(echo "$G_JSON" | jq -r '.status // empty' 2>/dev/null)" = "success" ]; then
+          G_IP=$(echo "$G_JSON" | jq -r '.query // ""')
+          G_CC=$(echo "$G_JSON" | jq -r '.countryCode // ""')
+          G_CN=$(echo "$G_JSON" | jq -r '.country // ""')
+          G_CT=$(echo "$G_JSON" | jq -r '.city // ""')
+          G_ISP=$(echo "$G_JSON" | jq -r '.isp // ""')
+          G_FL=$(cc_flag "$G_CC")
+          G_LOC="$G_CN"
+          [ -n "$G_CT" ] && G_LOC="${G_CN}, ${G_CT}"
+          OUT="${OUT}🟢 <b>${IF} (${DESC})</b>${STAR} — ${G_FL} <code>${G_IP:-$ADDR}</code>\n    ${G_LOC}${G_ISP:+ · <i>${G_ISP}</i>}\n"
+        else
+          OUT="${OUT}🟢 <b>${IF} (${DESC})</b>${STAR} — <code>${ADDR}</code>\n"
+        fi
         BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC}|vpntog:${IF}:down|⭐ Главный ${DESC}|vpnmain:${IF}\n"
       elif [ "$STATE" = "up" ]; then
-        OUT="${OUT}🟡 <b>${IF} (${DESC})</b> — подключается...\n"
+        OUT="${OUT}🟡 <b>${IF} (${DESC})</b>${STAR} — подключается...\n"
         BTN_LINES="${BTN_LINES}⏹ Выкл ${DESC}|vpntog:${IF}:down|⭐ Главный ${DESC}|vpnmain:${IF}\n"
       else
         OUT="${OUT}⚪ ${IF} (${DESC}) — выключен\n"
         BTN_LINES="${BTN_LINES}▶ Вкл ${DESC}|vpntog:${IF}:up|⭐ Главный ${DESC}|vpnmain:${IF}\n"
       fi
-    done < /tmp/tgbot_vpn_tmp
-    rm -f /tmp/tgbot_vpn_tmp
+    done < /tmp/tgbot_vgeo_rows
   else
     OUT="${OUT}⚪ Клиентских VPN-подключений пока нет\n"
   fi
+  rm -f /tmp/tgbot_vgeo_*
 
   POLS_SUMMARY=$(get_all_policies | while IFS='|' read -r pid pdesc; do
     [ -z "$pid" ] && continue
@@ -405,9 +579,118 @@ send_vpn_menu() {
       [[{text: "⭐ Главный Ethernet (ISP)", callback_data: "vpnmain:ISP"}]]
       + [inputs | split("|") | [{text: .[0], callback_data: .[1]}, {text: .[2], callback_data: .[3]}]]
       + [[{text: "➕ L2TP/IPsec", callback_data: "vpn:add:L2TP"}, {text: "➕ PPTP (MPPE)", callback_data: "vpn:add:PPTP"}, {text: "➕ SSTP", callback_data: "vpn:add:SSTP"}]]
+      + [[{text: "🔎 Проверить сайт через все подключения", callback_data: "vpn:sitecheck"}]]
+      + [[{text: "✏️ Переименовать / Удалить VPN", callback_data: "vpn:manage"}]]
     )}
-  ' 2>/dev/null || echo '{"inline_keyboard":[[{"text":"⭐ Главный Ethernet (ISP)","callback_data":"vpnmain:ISP"}],[{"text":"➕ L2TP/IPsec","callback_data":"vpn:add:L2TP"},{"text":"➕ PPTP (MPPE)","callback_data":"vpn:add:PPTP"},{"text":"➕ SSTP","callback_data":"vpn:add:SSTP"}]]}')
+  ' 2>/dev/null || echo '{"inline_keyboard":[[{"text":"⭐ Главный Ethernet (ISP)","callback_data":"vpnmain:ISP"}],[{"text":"➕ L2TP/IPsec","callback_data":"vpn:add:L2TP"},{"text":"➕ PPTP (MPPE)","callback_data":"vpn:add:PPTP"},{"text":"➕ SSTP","callback_data":"vpn:add:SSTP"}],[{"text":"🔎 Проверить сайт через все подключения","callback_data":"vpn:sitecheck"}],[{"text":"✏️ Переименовать / Удалить VPN","callback_data":"vpn:manage"}]]}')
   send_msg "$CHAT_ID" "$(printf "%b" "$OUT")" "$KB_JSON"
+}
+
+cmd_vpn_sitecheck() {
+  DOM="$(clean_domain "$1")"
+  if ! echo "$DOM" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; then
+    printf "❌ Укажите корректный домен (например: <code>chatgpt.com</code> или <code>youtube.com</code>)."
+    return
+  fi
+  rm -f /tmp/tgbot_site_*
+  ISPIF="$(get_isp_if)"
+  FIRST_POL=$(get_all_policies | head -n 1 | cut -d'|' -f1)
+  FIRST_GW=""
+  [ -n "$FIRST_POL" ] && FIRST_GW="$(get_policy_gw "$FIRST_POL")"
+  S_PIDS=""
+  S_LIST=""
+  UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  if [ -n "$ISPIF" ]; then
+    S_LIST="ISP|Прямой ISP (${ISPIF})|${ISPIF}\n"
+    curl -4 -s --interface "$ISPIF" --connect-timeout 4 --max-time 5 -A "$UA" -o /dev/null -w "%{http_code} %{time_starttransfer}" "https://${DOM}/" > /tmp/tgbot_site_ISP 2>/dev/null &
+    S_PIDS="$S_PIDS $!"
+  fi
+  VPNS="$(get_all_vpn_ifaces)"
+  if [ -n "$VPNS" ]; then
+    echo "$VPNS" > /tmp/tgbot_site_vpns
+    while IFS='|' read -r IF DESC STATE CONN ADDR; do
+      [ "$CONN" != "yes" ] && continue
+      [ -z "$ADDR" ] && continue
+      DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$ADDR" '$4 == ip || index($4, ip "/")==1 {print $2; exit}')
+      [ -z "$DEV" ] && continue
+      S_LIST="${S_LIST}${IF}|${DESC}|${DEV}\n"
+      curl -4 -s --interface "$DEV" --connect-timeout 4 --max-time 5 -A "$UA" -o /dev/null -w "%{http_code} %{time_starttransfer}" "https://${DOM}/" > "/tmp/tgbot_site_${IF}" 2>/dev/null &
+      S_PIDS="$S_PIDS $!"
+    done < /tmp/tgbot_site_vpns
+  fi
+  for p in $S_PIDS; do
+    wait "$p" 2>/dev/null || true
+  done
+
+  SITE_OUT="🔎 <b>Доступность: <code>${DOM}</code></b>\n"
+  if has_hydra; then
+    ROUTE=$(hrneo --match "$DOM" 2>/dev/null || true)
+    if echo "$ROUTE" | grep -q "^OK "; then
+      SITE_OUT="${SITE_OUT}• Маршрут HydraRoute: <b>🛡 ${ROUTE}</b>\n"
+    else
+      SITE_OUT="${SITE_OUT}• Маршрут HydraRoute: <b>🌐 Прямой ISP</b>\n"
+    fi
+  fi
+  SITE_OUT="${SITE_OUT}\n"
+
+  FAST_IF=""
+  FAST_DESC=""
+  FAST_MS="999999"
+  printf "%b" "$S_LIST" > /tmp/tgbot_site_list
+  while IFS='|' read -r S_ID S_DESC S_DEV; do
+    [ -z "$S_ID" ] && continue
+    RAW=$(cat "/tmp/tgbot_site_${S_ID}" 2>/dev/null || echo "000 0")
+    CODE=$(echo "$RAW" | awk '{print $1}')
+    MS=$(echo "$RAW" | awk '{printf "%.0f", ($2+0)*1000}')
+    STAR=""
+    [ -n "$FIRST_GW" ] && [ "$FIRST_GW" = "$S_ID" ] && STAR=" ⭐"
+    if [ "$S_ID" = "ISP" ]; then
+      LBL="🌐 <b>${S_DESC}</b>"
+    else
+      LBL="<b>${S_ID} (${S_DESC})</b>${STAR}"
+    fi
+    case "$CODE" in
+      200|201|202|204|206|301|302|303|307|308)
+        ST_TXT="🟢 HTTP ${CODE} (${MS} мс)"
+        if [ "$S_ID" != "ISP" ] && [ "${MS:-0}" -gt 0 ] && [ "$MS" -lt "$FAST_MS" ]; then
+          FAST_MS="$MS"
+          FAST_IF="$S_ID"
+          FAST_DESC="$S_DESC"
+        fi
+        ;;
+      403|451) ST_TXT="🟡 HTTP ${CODE} (геоблок/WAF, ${MS} мс)" ;;
+      4*)      ST_TXT="🟡 HTTP ${CODE} (${MS} мс)" ;;
+      5*)      ST_TXT="🟠 HTTP ${CODE} (ошибка сервера, ${MS} мс)" ;;
+      *)       ST_TXT="🔴 недоступен / таймаут" ;;
+    esac
+    SITE_OUT="${SITE_OUT}• ${LBL}: ${ST_TXT}\n"
+  done < /tmp/tgbot_site_list
+  rm -f /tmp/tgbot_site_*
+  if [ -n "$FAST_IF" ]; then
+    SITE_OUT="${SITE_OUT}\n🏆 <b>Быстрее всего через VPN:</b> <b>${FAST_IF} (${FAST_DESC})</b> (${FAST_MS} мс)"
+  fi
+  printf "%b" "$SITE_OUT"
+}
+
+send_vpn_manage_menu() {
+  M_CHAT="$1"
+  M_LINES=""
+  for IF in $(ndmc -c "show running-config" 2>/dev/null | awk '/^interface (L2TP|PPTP|SSTP)[0-9]+$/ {print $2}'); do
+    DESC="$(get_iface_desc "$IF")"
+    [ -z "$DESC" ] && DESC="$IF"
+    M_LINES="${M_LINES}✏️ ${DESC} (${IF})|vpnren:ask:${IF}|🗑 Удалить ${DESC}|vpndel:ask:${IF}\n"
+  done
+  if [ -z "$M_LINES" ]; then
+    send_msg "$M_CHAT" "⚪ Нет L2TP/PPTP/SSTP подключений для управления."
+    return
+  fi
+  M_KB=$(printf "%b" "$M_LINES" | grep -v '^$' | jq -Rn '
+    {inline_keyboard: (
+      [inputs | split("|") | [{text: .[0], callback_data: .[1]}, {text: .[2], callback_data: .[3]}]]
+      + [[{text: "⬅️ Назад к VPN", callback_data: "vpn:back"}]]
+    )}
+  ' 2>/dev/null || echo '{"inline_keyboard":[[{"text":"⬅️ Назад к VPN","callback_data":"vpn:back"}]]}')
+  send_msg "$M_CHAT" "✏️ <b>Управление VPN-подключениями</b>\n\nВыберите подключение для <b>переименования</b> или <b>удаления</b> (удаление потребует подтверждения):" "$M_KB"
 }
 
 make_vpn_primary() {
@@ -525,11 +808,37 @@ send_hydra_menu() {
   fi
   HRN=$(pidof hrneo >/dev/null 2>&1 && echo "✅ работает" || echo "❌ остановлен")
   CUSTOM=$(grep -v '^#' /opt/etc/HydraRoute/domain.conf 2>/dev/null | grep -v 'geosite:' | grep -v '^$' | head -n 15 | tr '\n' ', ' | sed 's/, $//')
-  LAN_IP=$(ip -o -4 addr show dev br0 2>/dev/null | awk '{print $4}' | cut -d'/' -f1)
+  LAN_IP="$(get_lan_ip)"
   TXT="🐉 <b>HydraRoute Neo</b>\n\n• Статус: <b>${HRN}</b>\n• Панель HRweb: <code>http://${LAN_IP:-192.168.1.1}:2000</code>"
   [ -n "$CUSTOM" ] && TXT="${TXT}\n• Ручные правила: <code>${CUSTOM}</code>"
-  KB='{"inline_keyboard":[[{"text":"🔍 Проверить сайт","callback_data":"hr:check"},{"text":"➕ Добавить сайт","callback_data":"hr:add"}],[{"text":"🗑 Удалить сайт","callback_data":"hr:del"},{"text":"🔄 Перезапустить","callback_data":"hr:reload"}]]}'
+  KB='{"inline_keyboard":[[{"text":"🔍 Проверить сайт","callback_data":"hr:check"},{"text":"➕ Добавить сайт","callback_data":"hr:add"}],[{"text":"➕ Добавить IP/сеть","callback_data":"hr:addip"},{"text":"📋 Мои домены/IP","callback_data":"hr:list"}],[{"text":"🗑 Удалить сайт","callback_data":"hr:del"},{"text":"🔄 Перезапустить","callback_data":"hr:reload"}]]}'
   send_msg "$CHAT_ID" "$(printf "%b" "$TXT")" "$KB"
+}
+
+cmd_hydra_list() {
+  DOMS=$(grep -v '^#' /opt/etc/HydraRoute/domain.conf 2>/dev/null | grep -v 'geosite:' | grep -v '^$' | sed 's/^/• /')
+  IPS=$(grep -v '^#' /opt/etc/HydraRoute/ip.list 2>/dev/null | grep -v '^$' | sed 's/^/• /')
+  OUT="📋 <b>Мои правила HydraRoute</b>\n\n<b>Пользовательские домены (domain.conf):</b>\n"
+  if [ -n "$DOMS" ]; then OUT="${OUT}<code>${DOMS}</code>\n\n"; else OUT="${OUT}<i>нет отдельных доменов</i>\n\n"; fi
+  OUT="${OUT}<b>Список ip.list:</b>\n"
+  if [ -n "$IPS" ]; then OUT="${OUT}<code>${IPS}</code>"; else OUT="${OUT}<i>пусто</i>"; fi
+  printf "%b" "$OUT"
+}
+
+cmd_add_ip() {
+  TARGET="$(echo "$1" | tr -d ' \t\r\n')"
+  if ! echo "$TARGET" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$'; then
+    printf "❌ Некорректный IP или подсеть.\nПример: <code>1.2.3.4</code> или <code>1.2.3.0/24</code>"
+    return
+  fi
+  if grep -qx "$TARGET" /opt/etc/HydraRoute/ip.list 2>/dev/null; then
+    printf "ℹ️ <code>%s</code> уже есть в <code>ip.list</code>." "$TARGET"
+    return
+  fi
+  echo "$TARGET" >> /opt/etc/HydraRoute/ip.list
+  /opt/etc/init.d/S99hrneo restart >/dev/null 2>&1 || true
+  sleep 2
+  printf "✅ Добавлено <code>%s</code> в <b>ip.list</b>! HydraRoute перезапущен." "$TARGET"
 }
 
 send_wg_menu() {
@@ -818,6 +1127,87 @@ cmd_devices() {
   printf "🏠 <b>Устройства онлайн</b>\n\n%s" "${LIST:-Нет активных устройств}"
 }
 
+iperf_running() {
+  pidof iperf3 >/dev/null 2>&1
+}
+
+stop_iperf() {
+  if [ -f /tmp/tgbot_iperf.pid ]; then
+    kill "$(cat /tmp/tgbot_iperf.pid)" 2>/dev/null || true
+    rm -f /tmp/tgbot_iperf.pid
+  fi
+  pkill -x iperf3 2>/dev/null || killall iperf3 2>/dev/null || true
+}
+
+start_iperf() {
+  MODE="$1"
+  IBIN="$(get_iperf_bin)"
+  [ -z "$IBIN" ] && return 1
+  LAN_IP="$(get_lan_ip)"
+  LAN_IP="${LAN_IP:-192.168.1.1}"
+  stop_iperf
+  if [ "$MODE" = "once" ]; then
+    "$IBIN" -s -1 -B "$LAN_IP" >/dev/null 2>&1 &
+  else
+    "$IBIN" -s -B "$LAN_IP" >/dev/null 2>&1 &
+  fi
+  IPID=$!
+  echo "$IPID" > /tmp/tgbot_iperf.pid
+  ( sleep 180; kill "$IPID" 2>/dev/null || true; [ "$(cat /tmp/tgbot_iperf.pid 2>/dev/null)" = "$IPID" ] && rm -f /tmp/tgbot_iperf.pid ) >/dev/null 2>&1 &
+}
+
+send_devices_menu() {
+  CHAT_ID="$1"
+  OUT="$(cmd_devices)"
+  IBIN="$(get_iperf_bin)"
+  LAN_IP="$(get_lan_ip)"
+  LAN_IP="${LAN_IP:-192.168.1.1}"
+  if [ -n "$IBIN" ]; then
+    if iperf_running; then
+      OUT="${OUT}\n\n📶 <b>iPerf3:</b> 🟢 запущен (<code>${LAN_IP}:5201</code>, только LAN)"
+      KB='{"inline_keyboard":[[{"text":"⏹ Остановить iPerf3","callback_data":"iperf:stop"},{"text":"🔄 Обновить","callback_data":"dev:refresh"}]]}'
+    else
+      OUT="${OUT}\n\n📶 <b>iPerf3:</b> ⚪ остановлен"
+      KB='{"inline_keyboard":[[{"text":"📶 iPerf3 (1 тест)","callback_data":"iperf:once"},{"text":"📶 iPerf3 (3 мин)","callback_data":"iperf:bg"}],[{"text":"🔄 Обновить список","callback_data":"dev:refresh"}]]}'
+    fi
+    send_msg "$CHAT_ID" "$(printf "%b" "$OUT")" "$KB"
+  else
+    send_msg "$CHAT_ID" "$(printf "%b" "$OUT")"
+  fi
+}
+
+send_speed_menu() {
+  CHAT_ID="$1"
+  KB='{"inline_keyboard":[[{"text":"🚀 Замерить скорость (4 потока)","callback_data":"spd:run"}],[{"text":"📡 Пинг / Трассировка сайта","callback_data":"net:ping"}]]}'
+  send_msg "$CHAT_ID" "🚀 <b>Скорость и диагностика</b>\n\n• <b>Замер скорости</b> — 4 параллельных потока (до 6 сек на тест, чистая скорость без DNS/TLS): для ISP — Google + Яндекс, для VPN — Cloudflare Anycast (мир) + Яндекс (РФ), плюс выбор лучшего главным с подтверждением.\n• <b>Пинг / Трассировка</b> — проверка любого сайта или IP." "$KB"
+}
+
+cmd_ping_trace() {
+  RAW="$1"
+  HOST="$(echo "$RAW" | tr 'A-Z' 'a-z' | sed 's|^https\?://||; s|/.*||; s|^\.||' | tr -cd 'a-z0-9._-')"
+  if [ -z "$HOST" ]; then
+    printf "❌ Укажите домен или IP (например: <code>youtube.com</code> или <code>8.8.8.8</code>)."
+    return
+  fi
+  IP=$(nslookup "$HOST" 127.0.0.1 2>/dev/null | awk '/^Address [0-9]+:/{ip=$3} END{print ip}')
+  PING_OUT=$(ping -4 -c 4 -W 2 "$HOST" 2>&1 | tail -n 2)
+  TR_OUT=$(traceroute -4 -n -m 8 -w 1 "$HOST" 2>/dev/null | tail -n +2 | head -n 8)
+  printf "📡 <b>Пинг и трассировка: <code>%s</code></b>\n" "$HOST"
+  printf "• DNS IP: <code>%s</code>\n" "${IP:-$HOST}"
+  if has_hydra; then
+    ROUTE=$(hrneo --match "$HOST" 2>/dev/null || true)
+    if echo "$ROUTE" | grep -q "^OK "; then
+      printf "• Маршрут HydraRoute: 🛡 <code>%s</code>\n" "$ROUTE"
+    else
+      printf "• Маршрут HydraRoute: 🌐 <b>Прямой ISP</b>\n"
+    fi
+  fi
+  printf "\n<b>Ping (4 пакета):</b>\n<code>%s</code>\n" "${PING_OUT:-нет ответа}"
+  if [ -n "$TR_OUT" ]; then
+    printf "\n<b>Traceroute (до 8 хопов):</b>\n<code>%s</code>" "$TR_OUT"
+  fi
+}
+
 measure_ping() {
   DEV="$1"; HOST="$2"
   P=$(ping -4 -I "$DEV" -c 2 -W 2 "$HOST" 2>/dev/null | awk -F'/' '/round-trip|rtt/ {v=$(NF-1)+0; if(v<10) printf "%.1f", v; else printf "%.0f", v; exit}')
@@ -827,39 +1217,64 @@ measure_ping() {
   echo "$P"
 }
 
-fmt_speed() {
-  RAW="$1"; PING_MS="$2"
-  echo "$RAW" | awk -v p="$PING_MS" '{
-    spd=($1+0)*8/1000000;
-    if (spd <= 0.05) {
+measure_multi() {
+  M_DEV="$1"; M_URL="$2"; M_RANGE="${3:-}"
+  rm -f /tmp/tgbot_spd_s_*
+  M_PIDS=""
+  for s in 1 2 3 4; do
+    if [ -n "$M_RANGE" ]; then
+      curl -4 -s --interface "$M_DEV" -L -r "$M_RANGE" -o /dev/null --connect-timeout 4 --max-time 6 -w "%{size_download} %{time_total} %{time_starttransfer}\n" "$M_URL" > "/tmp/tgbot_spd_s_${s}" 2>/dev/null &
+    else
+      curl -4 -s --interface "$M_DEV" -L -o /dev/null --connect-timeout 4 --max-time 6 -w "%{size_download} %{time_total} %{time_starttransfer}\n" "$M_URL" > "/tmp/tgbot_spd_s_${s}" 2>/dev/null &
+    fi
+    M_PIDS="$M_PIDS $!"
+  done
+  for p in $M_PIDS; do
+    wait "$p" 2>/dev/null || true
+  done
+  M_MBPS=$(awk '{sz=$1+0; tot=$2+0; ttfb=$3+0; dt=tot-ttfb; if(dt<0.05) dt=tot; if(sz>0 && dt>=0.05) sum += (sz*8/1000000)/dt} END {printf "%.1f", sum+0}' /tmp/tgbot_spd_s_1 /tmp/tgbot_spd_s_2 /tmp/tgbot_spd_s_3 /tmp/tgbot_spd_s_4 2>/dev/null || echo "0.0")
+  rm -f /tmp/tgbot_spd_s_*
+  echo "${M_MBPS:-0.0}"
+}
+
+fmt_mbps() {
+  M_VAL="${1:-0.0}"; M_PING="${2:-}"
+  awk -v s="$M_VAL" -v p="$M_PING" 'BEGIN {
+    if (s+0 <= 0.05) {
       if (p != "") printf "ошибка/таймаут (%s мс)", p;
       else printf "недоступен";
     } else {
-      if (p != "") ms=p;
-      else if ($2+0 > $3+0) ms=sprintf("%.0f", ($2-$3)*1000);
-      else ms="—";
-      printf "%.1f Мбит/с (%s мс)", spd, ms;
+      if (p != "") printf "%.1f Мбит/с (%s мс)", s+0, p;
+      else printf "%.1f Мбит/с", s+0;
     }
   }'
 }
 
-cmd_speed() {
+send_speed_result() {
+  SPD_CHAT="$1"
   G_URL="https://dl.google.com/go/go1.22.0.linux-amd64.tar.gz"
-  G_RANGE="0-31457279"
+  G_RANGE="0-26214399"
+  CF_URL="https://speed.cloudflare.com/__down?bytes=25000000"
   Y_URL="https://download.cdn.yandex.net/browser/yandex/ru/Yandex.exe"
   Y_RANGE="0-20971519"
   ISPIF="$(get_isp_if)"
-  OUT="🚀 <b>Замер скорости (Google + Яндекс CDN)</b>\n<i>Скачивание: 30 МБ с Google CDN и 20 МБ с Яндекс CDN (в 1 поток)</i>\n\n"
+  FIRST_POL=$(get_all_policies | head -n 1 | cut -d'|' -f1)
+  FIRST_GW=""
+  [ -n "$FIRST_POL" ] && FIRST_GW="$(get_policy_gw "$FIRST_POL")"
+  SPD_OUT="🚀 <b>Замер скорости (4 потока, чистая передача)</b>\n<i>ISP: Google + Яндекс | VPN: Cloudflare Anycast (мир) + Яндекс (РФ), до 6 сек на тест</i>\n\n"
   if [ -n "$ISPIF" ]; then
-    G_RAW=$(curl -4 -s --interface "$ISPIF" -r "$G_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$G_URL" 2>/dev/null || echo "0 0 0")
+    G_MBPS=$(measure_multi "$ISPIF" "$G_URL" "$G_RANGE")
     G_PING=$(measure_ping "$ISPIF" "dl.google.com")
-    G_RES=$(fmt_speed "$G_RAW" "$G_PING")
-    Y_RAW=$(curl -4 -s --interface "$ISPIF" -L -r "$Y_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$Y_URL" 2>/dev/null || echo "0 0 0")
+    G_RES=$(fmt_mbps "$G_MBPS" "$G_PING")
+    Y_MBPS=$(measure_multi "$ISPIF" "$Y_URL" "$Y_RANGE")
     Y_PING=$(measure_ping "$ISPIF" "download.cdn.yandex.net")
-    Y_RES=$(fmt_speed "$Y_RAW" "$Y_PING")
-    OUT="${OUT}🌐 <b>Прямой ISP (${ISPIF}):</b>\n  • Google: ${G_RES}\n  • Яндекс: ${Y_RES}\n\n"
+    Y_RES=$(fmt_mbps "$Y_MBPS" "$Y_PING")
+    SPD_OUT="${SPD_OUT}🌐 <b>Прямой ISP (${ISPIF}):</b>\n  • Google: ${G_RES}\n  • Яндекс: ${Y_RES}\n\n"
   fi
   FOUND_VPN=0
+  BEST_IF=""
+  BEST_DESC=""
+  BEST_SCORE="0"
   VPNS="$(get_all_vpn_ifaces)"
   if [ -n "$VPNS" ]; then
     echo "$VPNS" > /tmp/tgbot_spd_tmp
@@ -869,18 +1284,70 @@ cmd_speed() {
       DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$ADDR" '$4 == ip || index($4, ip "/")==1 {print $2; exit}')
       [ -z "$DEV" ] && continue
       FOUND_VPN=1
-      G_RAW=$(curl -4 -s --interface "$DEV" -r "$G_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$G_URL" 2>/dev/null || echo "0 0 0")
-      G_PING=$(measure_ping "$DEV" "dl.google.com")
-      G_RES=$(fmt_speed "$G_RAW" "$G_PING")
-      Y_RAW=$(curl -4 -s --interface "$DEV" -L -r "$Y_RANGE" -o /dev/null --max-time 15 -w "%{speed_download} %{time_connect} %{time_namelookup}" "$Y_URL" 2>/dev/null || echo "0 0 0")
+      CF_MBPS=$(measure_multi "$DEV" "$CF_URL" "")
+      CF_PING=$(measure_ping "$DEV" "1.1.1.1")
+      CF_RES=$(fmt_mbps "$CF_MBPS" "$CF_PING")
+      Y_MBPS=$(measure_multi "$DEV" "$Y_URL" "$Y_RANGE")
       Y_PING=$(measure_ping "$DEV" "download.cdn.yandex.net")
-      Y_RES=$(fmt_speed "$Y_RAW" "$Y_PING")
-      OUT="${OUT}🟢 <b>${IF} (${DESC}):</b>\n  • Google: ${G_RES}\n  • Яндекс: ${Y_RES}\n"
+      Y_RES=$(fmt_mbps "$Y_MBPS" "$Y_PING")
+      STAR=""
+      [ -n "$FIRST_GW" ] && [ "$FIRST_GW" = "$IF" ] && STAR=" ⭐"
+      SPD_OUT="${SPD_OUT}🟢 <b>${IF} (${DESC})</b>${STAR}:\n  • Мир (CF): ${CF_RES}\n  • РФ (Яндекс): ${Y_RES}\n"
+      CUR_SCORE=$(awk -v a="$CF_MBPS" -v b="$Y_MBPS" 'BEGIN {printf "%.1f", (a+0 + b+0)/2}')
+      if awk -v a="$CUR_SCORE" -v b="$BEST_SCORE" 'BEGIN {exit !(a+0 > b+0 && a+0 > 0.1)}'; then
+        BEST_SCORE="$CUR_SCORE"
+        BEST_IF="$IF"
+        BEST_DESC="$DESC"
+      fi
     done < /tmp/tgbot_spd_tmp
     rm -f /tmp/tgbot_spd_tmp
   fi
-  [ "$FOUND_VPN" = "0" ] && OUT="${OUT}⚪ Активных VPN-подключений нет\n"
-  printf "%b" "$OUT"
+  if [ "$FOUND_VPN" = "0" ]; then
+    SPD_OUT="${SPD_OUT}⚪ Активных VPN-подключений нет\n"
+    send_msg "$SPD_CHAT" "$(printf "%b" "$SPD_OUT")"
+    return
+  fi
+
+  SPD_KB=""
+  if [ -n "$BEST_IF" ]; then
+    SPD_OUT="${SPD_OUT}\n🏆 <b>Лучший VPN:</b> <b>${BEST_IF} (${BEST_DESC})</b> (ср. ${BEST_SCORE} Мбит/с)\n"
+    BTN_LINES=""
+    ALREADY_ALL=1
+    POL_COUNT=0
+    POL_LIST="$(get_all_policies)"
+    if [ -n "$POL_LIST" ]; then
+      echo "$POL_LIST" > /tmp/tgbot_spd_pols
+      while IFS='|' read -r pid pdesc; do
+        [ -z "$pid" ] && continue
+        POL_COUNT=$((POL_COUNT + 1))
+        gw="$(get_policy_gw "$pid")"
+        if [ "$gw" != "$BEST_IF" ]; then
+          ALREADY_ALL=0
+          gdesc=""
+          [ -n "$gw" ] && gdesc="$(get_iface_desc "$gw")"
+          [ "$gw" = "ISP" ] && gdesc="Ethernet"
+          if [ -n "$gw" ]; then
+            SPD_OUT="${SPD_OUT}• В <b>${pdesc}</b> сейчас главный: <b>${gw} (${gdesc:-$gw})</b>\n"
+          else
+            SPD_OUT="${SPD_OUT}• В <b>${pdesc}</b> сейчас нет активного шлюза\n"
+          fi
+          BTN_LINES="${BTN_LINES}⭐ Сделать ${BEST_DESC} главным (${pdesc})|spdbest:ask:${BEST_IF}:${pid}\n"
+        fi
+      done < /tmp/tgbot_spd_pols
+      rm -f /tmp/tgbot_spd_pols
+    fi
+    if [ "$POL_COUNT" -gt 0 ] && [ "$ALREADY_ALL" = "1" ]; then
+      SPD_OUT="${SPD_OUT}✅ <i>Уже установлен главным — замена не требуется.</i>\n"
+    elif [ -n "$BTN_LINES" ]; then
+      SPD_KB=$(printf "%b" "$BTN_LINES" | grep -v '^$' | jq -Rn '{inline_keyboard: [inputs | split("|") | [{text: .[0], callback_data: .[1]}]]}' 2>/dev/null || true)
+    fi
+  fi
+
+  if [ -n "$SPD_KB" ]; then
+    send_msg "$SPD_CHAT" "$(printf "%b" "$SPD_OUT")" "$SPD_KB"
+  else
+    send_msg "$SPD_CHAT" "$(printf "%b" "$SPD_OUT")"
+  fi
 }
 
 send_wol_menu() {
@@ -1157,6 +1624,12 @@ check_new_devices() {
 
 # Initial transport detection & startup
 pick_tg_if >/dev/null
+
+# Register Telegram slash-command menu
+tg_curl --max-time 10 -X POST "${API}/setMyCommands" \
+  -H "Content-Type: application/json" \
+  -d '{"commands":[{"command":"menu","description":"Главное меню"},{"command":"status","description":"Статус роутера и LED"},{"command":"log","description":"Последние 10 записей журнала"},{"command":"vpn","description":"Подключения (IP, страна, VPN)"},{"command":"site","description":"Проверить сайт через все подключения"},{"command":"policies","description":"Политики устройств"},{"command":"wg","description":"WireGuard-сервер"},{"command":"devices","description":"Устройства онлайн и iPerf3"},{"command":"speed","description":"Замер скорости (4 потока) и пинг"},{"command":"ping","description":"Пинг и трассировка сайта"},{"command":"wol","description":"Wake-on-LAN"}]}' >/dev/null 2>&1 || true
+
 check_new_devices
 check_vpn_health
 
@@ -1197,8 +1670,129 @@ while true; do
             case "$CB_DATA" in
               hr:check) echo "hr_check" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите домен"; send_msg "$CB_CHAT" "🔍 Напишите домен для проверки (например: <code>youtube.com</code>):" ;;
               hr:add)   echo "hr_add" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите домен"; send_msg "$CB_CHAT" "➕ Напишите домен (или <code>домен Политика</code>):" ;;
+              hr:addip) echo "hr_addip" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите IP"; send_msg "$CB_CHAT" "➕ Напишите IP или подсеть для добавления в <b>ip.list</b>:\nПример: <code>1.2.3.4</code> или <code>1.2.3.0/24</code>" "$CANCEL_KB" ;;
+              hr:list)  answer_cb "$CB_ID" "📋 Список правил"; send_msg "$CB_CHAT" "$(cmd_hydra_list)" ;;
               hr:del)   echo "hr_del" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите домен"; send_msg "$CB_CHAT" "🗑 Напишите домен для удаления:" ;;
               hr:reload) answer_cb "$CB_ID" "🔄 Перезапускаю..."; /opt/etc/init.d/S99hrneo restart >/dev/null 2>&1 || true; sleep 3; send_hydra_menu "$CB_CHAT" ;;
+              st:refresh) answer_cb "$CB_ID" "Обновлено"; send_status_menu "$CB_CHAT" ;;
+              led:off)
+                ndmc -c "no system led power schedule" >/dev/null 2>&1 || true
+                ndmc -c "system led power shutdown all" >/dev/null 2>&1 || true
+                ndmc -c "system configuration save" >/dev/null 2>&1 || true
+                answer_cb "$CB_ID" "🌙 LED выключены"
+                send_status_menu "$CB_CHAT"
+                ;;
+              led:on)
+                ndmc -c "no system led power schedule" >/dev/null 2>&1 || true
+                ndmc -c "no system led power shutdown" >/dev/null 2>&1 || true
+                ndmc -c "system configuration save" >/dev/null 2>&1 || true
+                answer_cb "$CB_ID" "💡 LED включены"
+                send_status_menu "$CB_CHAT"
+                ;;
+              led:sched)
+                answer_cb "$CB_ID" "⏰ Расписание LED"
+                send_led_sched_menu "$CB_CHAT"
+                ;;
+              ledsched:custom)
+                echo "led_sched" > "$AWAIT_FILE"
+                answer_cb "$CB_ID" "Введите время"
+                send_msg "$CB_CHAT" "⏰ Напишите время выключения и включения в формате <code>ЧЧ:ММ-ЧЧ:ММ</code>\nНапример: <code>23:30-07:30</code>" "$CANCEL_KB"
+                ;;
+              ledsched:off)
+                ndmc -c "no system led power shutdown" >/dev/null 2>&1 || true
+                ndmc -c "no system led power schedule" >/dev/null 2>&1 || true
+                ndmc -c "no schedule led_night" >/dev/null 2>&1 || true
+                ndmc -c "system configuration save" >/dev/null 2>&1 || true
+                answer_cb "$CB_ID" "❌ Расписание отключено"
+                send_status_menu "$CB_CHAT"
+                ;;
+              ledsched:*)
+                SPEC="${CB_DATA#ledsched:}"
+                RES="$(set_led_schedule "$SPEC")"
+                answer_cb "$CB_ID" "✅ Расписание сохранено"
+                send_msg "$CB_CHAT" "$RES"
+                send_status_menu "$CB_CHAT"
+                ;;
+              dev:refresh)
+                answer_cb "$CB_ID" "Обновлено"
+                send_devices_menu "$CB_CHAT"
+                ;;
+              iperf:once)
+                LAN_IP="$(get_lan_ip)"; LAN_IP="${LAN_IP:-192.168.1.1}"
+                start_iperf "once"
+                sleep 1
+                answer_cb "$CB_ID" "📶 iPerf3 запущен (1 тест)"
+                send_msg "$CB_CHAT" "📶 <b>iPerf3 запущен (1 тест, автовыключение через 3 мин)!</b>\n• Адрес: <code>${LAN_IP}</code>\n• Порт: <code>5201</code> (только LAN)\n\nКоманда для ПК:\n<code>iperf3 -c ${LAN_IP} -P 4 -R</code>"
+                send_devices_menu "$CB_CHAT"
+                ;;
+              iperf:bg)
+                LAN_IP="$(get_lan_ip)"; LAN_IP="${LAN_IP:-192.168.1.1}"
+                start_iperf "bg"
+                sleep 1
+                answer_cb "$CB_ID" "📶 iPerf3 запущен (3 мин)"
+                send_msg "$CB_CHAT" "📶 <b>iPerf3 запущен на 3 минуты!</b>\n• Адрес: <code>${LAN_IP}</code>\n• Порт: <code>5201</code> (только LAN)\n\nКоманда для ПК:\n<code>iperf3 -c ${LAN_IP} -P 4 -R</code>"
+                send_devices_menu "$CB_CHAT"
+                ;;
+              iperf:stop)
+                stop_iperf
+                answer_cb "$CB_ID" "⏹ iPerf3 остановлен"
+                send_devices_menu "$CB_CHAT"
+                ;;
+              net:ping)
+                echo "ping_host" > "$AWAIT_FILE"
+                answer_cb "$CB_ID" "Введите сайт или IP"
+                send_msg "$CB_CHAT" "📡 Напишите домен или IP для пинга и трассировки (например: <code>youtube.com</code> или <code>8.8.8.8</code>):" "$CANCEL_KB"
+                ;;
+              spd:run)
+                answer_cb "$CB_ID" "⏳ Замеряю скорость..."
+                send_msg "$CB_CHAT" "⏳ Замеряю скорость всех активных каналов (4 потока, ~30–40 сек)..."
+                send_speed_result "$CB_CHAT"
+                ;;
+              spdbest:ask:*)
+                REST="${CB_DATA#spdbest:ask:}"
+                IF="${REST%:*}"
+                POL="${REST##*:}"
+                TDESC="$(get_iface_desc "$IF")"
+                CUR_GW="$(get_policy_gw "$POL")"
+                if [ "$CUR_GW" = "$IF" ]; then
+                  answer_cb "$CB_ID" "✅ Уже стоит главным!"
+                  send_msg "$CB_CHAT" "✅ <b>${IF} (${TDESC:-$IF})</b> уже стоит главным в политике <b>${POL}</b> — замена не требуется."
+                else
+                  CDESC=""
+                  [ -n "$CUR_GW" ] && CDESC="$(get_iface_desc "$CUR_GW")"
+                  [ "$CUR_GW" = "ISP" ] && CDESC="Ethernet"
+                  CUR_LBL="${CUR_GW:-нет}"
+                  [ -n "$CUR_GW" ] && CUR_LBL="${CUR_GW} (${CDESC:-$CUR_GW})"
+                  answer_cb "$CB_ID" "Подтвердите замену"
+                  CONF_KB=$(jq -n --arg y "spdbest:yes:${IF}:${POL}" '{inline_keyboard: [[{text: "✅ Да, заменить", callback_data: $y}, {text: "❌ Отмена", callback_data: "spdbest:no"}]]}')
+                  send_msg "$CB_CHAT" "⚠️ <b>Подтвердите замену главного VPN</b>\n\n• Политика: <b>${POL}</b>\n• Сейчас главный: <b>${CUR_LBL}</b>\n• Новый главный: <b>${IF} (${TDESC:-$IF})</b>\n\nПереключить?" "$CONF_KB"
+                fi
+                ;;
+              spdbest:yes:*)
+                REST="${CB_DATA#spdbest:yes:}"
+                IF="${REST%:*}"
+                POL="${REST##*:}"
+                TDESC="$(get_iface_desc "$IF")"
+                CUR_GW="$(get_policy_gw "$POL")"
+                if [ "$CUR_GW" = "$IF" ]; then
+                  answer_cb "$CB_ID" "✅ Уже стоит главным!"
+                  send_msg "$CB_CHAT" "✅ <b>${IF} (${TDESC:-$IF})</b> уже является главным в политике <b>${POL}</b>."
+                else
+                  answer_cb "$CB_ID" "⭐ Переключаю на ${TDESC:-$IF}..."
+                  make_vpn_primary "$IF" "$POL"
+                  sleep 2
+                  NEW_GW="$(get_policy_gw "$POL")"
+                  if [ "$NEW_GW" = "$IF" ]; then
+                    send_msg "$CB_CHAT" "✅ <b>Главный VPN изменён!</b>\n• Политика: <b>${POL}</b>\n• Новый главный: <b>${IF} (${TDESC:-$IF})</b> ⭐"
+                  else
+                    send_msg "$CB_CHAT" "⭐ Приоритет <b>${IF} (${TDESC:-$IF})</b> для политики <b>${POL}</b> сохранён (активный шлюз: <code>${NEW_GW:-—}</code>)."
+                  fi
+                fi
+                ;;
+              spdbest:no)
+                answer_cb "$CB_ID" "Отменено"
+                send_msg "$CB_CHAT" "❌ Замена главного VPN отменена."
+                ;;
               wg:add)   echo "wg_add" > "$AWAIT_FILE"; answer_cb "$CB_ID" "Введите имя"; send_msg "$CB_CHAT" "📱 Напишите имя профиля латиницей (например: <code>Phone</code>):" ;;
               wdtt:refresh) answer_cb "$CB_ID" "Обновлено"; send_wdtt_menu "$CB_CHAT" ;;
               wdtt:check) answer_cb "$CB_ID" "Проверяю GitHub..."; send_msg "$CB_CHAT" "$(cmd_wdtt_check)" ;;
@@ -1268,6 +1862,63 @@ while true; do
                 answer_cb "$CB_ID" ""
                 send_vpn_menu "$CB_CHAT"
                 ;;
+              vpn:sitecheck)
+                echo "vpn_site" > "$AWAIT_FILE"
+                answer_cb "$CB_ID" "Введите домен"
+                send_msg "$CB_CHAT" "🔎 Напишите домен сайта для проверки через <b>ISP и все активные VPN</b> (например: <code>chatgpt.com</code> или <code>youtube.com</code>):" "$CANCEL_KB"
+                ;;
+              vpn:manage)
+                answer_cb "$CB_ID" "Управление VPN"
+                send_vpn_manage_menu "$CB_CHAT"
+                ;;
+              vpnren:ask:*)
+                IF="${CB_DATA#vpnren:ask:}"
+                case "$IF" in
+                  L2TP[0-9]|L2TP[0-9][0-9]|PPTP[0-9]|PPTP[0-9][0-9]|SSTP[0-9]|SSTP[0-9][0-9])
+                    TDESC="$(get_iface_desc "$IF")"
+                    printf "%s" "$IF" > /tmp/tgbot_vpn_target
+                    echo "vpn_ren" > "$AWAIT_FILE"
+                    answer_cb "$CB_ID" "Введите новое имя"
+                    send_msg "$CB_CHAT" "✏️ <b>Переименование ${IF} (${TDESC:-$IF})</b>\n\nВведите новое название (латиница, цифры, дефис, например: <code>DE-Main</code>):" "$CANCEL_KB"
+                    ;;
+                  *) answer_cb "$CB_ID" "Неверный интерфейс" ;;
+                esac
+                ;;
+              vpndel:ask:*)
+                IF="${CB_DATA#vpndel:ask:}"
+                case "$IF" in
+                  L2TP[0-9]|L2TP[0-9][0-9]|PPTP[0-9]|PPTP[0-9][0-9]|SSTP[0-9]|SSTP[0-9][0-9])
+                    INFO=$(ndmc -c "show interface ${IF}" 2>/dev/null || true)
+                    TDESC=$(echo "$INFO" | awk -F': ' '/description:/ {print $2; exit}')
+                    CONN=$(echo "$INFO" | awk -F': ' '/connected:/ {print $2; exit}')
+                    ST_L="⚪ выключен"
+                    [ "$CONN" = "yes" ] && ST_L="🟢 подключён"
+                    answer_cb "$CB_ID" "Подтвердите удаление"
+                    DEL_KB=$(jq -n --arg y "vpndel:yes:${IF}" '{inline_keyboard: [[{text: "🗑 Да, удалить навсегда", callback_data: $y}, {text: "❌ Отмена", callback_data: "vpn:manage"}]]}')
+                    send_msg "$CB_CHAT" "⚠️ <b>Удалить VPN-подключение?</b>\n\n• Интерфейс: <b>${IF} (${TDESC:-$IF})</b>\n• Статус: ${ST_L}\n\nИнтерфейс и его настройки будут удалены безвозвратно." "$DEL_KB"
+                    ;;
+                  *) answer_cb "$CB_ID" "Неверный интерфейс" ;;
+                esac
+                ;;
+              vpndel:yes:*)
+                IF="${CB_DATA#vpndel:yes:}"
+                case "$IF" in
+                  L2TP[0-9]|L2TP[0-9][0-9]|PPTP[0-9]|PPTP[0-9][0-9]|SSTP[0-9]|SSTP[0-9][0-9])
+                    TDESC="$(get_iface_desc "$IF")"
+                    answer_cb "$CB_ID" "🗑 Удаляю ${IF}..."
+                    ndmc -c "interface ${IF} down" >/dev/null 2>&1 || true
+                    for pid in $(get_all_policies | cut -d'|' -f1); do
+                      ndmc -c "no ip policy ${pid} permit global ${IF}" >/dev/null 2>&1 || true
+                    done
+                    ndmc -c "no interface ${IF}" >/dev/null 2>&1 || true
+                    ndmc -c "system configuration save" >/dev/null 2>&1 || true
+                    sleep 1
+                    send_msg "$CB_CHAT" "🗑 Подключение <b>${IF} (${TDESC:-$IF})</b> удалено из роутера и политик."
+                    send_vpn_menu "$CB_CHAT"
+                    ;;
+                  *) answer_cb "$CB_ID" "Неверный интерфейс" ;;
+                esac
+                ;;
               wol:*)
                 MAC="${CB_DATA#wol:}"
                 ndmc -c "ip hotspot wake ${MAC}" >/dev/null 2>&1 || true
@@ -1320,14 +1971,47 @@ while true; do
           AWAIT_MODE="$(cat "$AWAIT_FILE")"
           case "$TEXT" in
             "❌ Отмена"|"📊 Статус"|"🐉 HydraRoute"|"🌐 VPN"|"🔀 Политики"|"📱 WireGuard"|"🛡 qWDTT"|"🏠 Устройства"|"🚀 Скорость"|"⚡ Wake-on-LAN"|"📋 Журнал"|"🔄 Перезагрузка"|"/start"|"/menu"|"/help"|"/cancel")
-              rm -f "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*
+              rm -f "$AWAIT_FILE" /tmp/tgbot_vpnwiz_* /tmp/tgbot_vpn_target
               ;;
             *)
               rm -f "$AWAIT_FILE"
               case "$AWAIT_MODE" in
                 hr_check) send_msg "$CHAT_ID" "$(cmd_check_domain "$TEXT")"; continue ;;
                 hr_add)   set -- $TEXT; send_msg "$CHAT_ID" "$(cmd_add_domain "${1:-}" "${2:-}")"; continue ;;
+                hr_addip) send_msg "$CHAT_ID" "$(cmd_add_ip "$TEXT")"; continue ;;
                 hr_del)   send_msg "$CHAT_ID" "$(cmd_del_domain "$TEXT")"; continue ;;
+                led_sched)
+                  RES="$(set_led_schedule "$TEXT")"
+                  send_msg "$CHAT_ID" "$RES"
+                  send_status_menu "$CHAT_ID"
+                  continue
+                  ;;
+                ping_host)
+                  PING_TARGET="$TEXT"
+                  send_msg "$CHAT_ID" "⏳ Проверяю <code>${PING_TARGET}</code> (пинг + трассировка)..."
+                  send_msg "$CHAT_ID" "$(cmd_ping_trace "$PING_TARGET")"
+                  continue
+                  ;;
+                vpn_site)
+                  SITE_TARGET="$TEXT"
+                  send_msg "$CHAT_ID" "⏳ Проверяю <code>${SITE_TARGET}</code> через ISP и все активные VPN..."
+                  send_msg "$CHAT_ID" "$(cmd_vpn_sitecheck "$SITE_TARGET")"
+                  continue
+                  ;;
+                vpn_ren)
+                  V_IF="$(cat /tmp/tgbot_vpn_target 2>/dev/null || true)"
+                  rm -f /tmp/tgbot_vpn_target
+                  NEW_NAME=$(echo "$TEXT" | tr -cd 'A-Za-z0-9._-')
+                  if [ -z "$V_IF" ] || [ -z "$NEW_NAME" ]; then
+                    send_msg "$CHAT_ID" "❌ Некорректное имя (используйте латиницу, цифры, <code>-</code> или <code>_</code>)."
+                  else
+                    ndmc -c "interface ${V_IF} description ${NEW_NAME}" >/dev/null 2>&1
+                    ndmc -c "system configuration save" >/dev/null 2>&1
+                    send_msg "$CHAT_ID" "✅ Интерфейс <b>${V_IF}</b> переименован в <b>${NEW_NAME}</b>!"
+                    send_vpn_menu "$CHAT_ID"
+                  fi
+                  continue
+                  ;;
                 wg_add)   cmd_add_wg "$CHAT_ID" "$TEXT"; continue ;;
                 vpn_1)
                   L_TYPE="$(cat /tmp/tgbot_vpnwiz_type 2>/dev/null || echo L2TP)"
@@ -1391,19 +2075,35 @@ while true; do
 
         case "$TEXT" in
           "/start"|"/menu"|"/help") send_msg "$CHAT_ID" "🤖 <b>Панель управления роутером</b>\nИспользуйте кнопки меню ниже." ;;
-          *"Статус"|"/status") send_msg "$CHAT_ID" "$(cmd_status)" ;;
+          *"Статус"|"/status") send_status_menu "$CHAT_ID" ;;
           *"Журнал"|"/log") send_msg "$CHAT_ID" "$(cmd_log)" ;;
           *"HydraRoute"|"/hydra") send_hydra_menu "$CHAT_ID" ;;
           *"VPN"|"/vpn") send_vpn_menu "$CHAT_ID" ;;
+          /site*)
+            S_ARG=$(echo "$TEXT" | awk '{print $2}')
+            if [ -z "$S_ARG" ]; then
+              echo "vpn_site" > "$AWAIT_FILE"
+              send_msg "$CHAT_ID" "🔎 Напишите домен сайта для проверки через все подключения:" "$CANCEL_KB"
+            else
+              send_msg "$CHAT_ID" "⏳ Проверяю <code>${S_ARG}</code> через ISP и все активные VPN..."
+              send_msg "$CHAT_ID" "$(cmd_vpn_sitecheck "$S_ARG")"
+            fi
+            ;;
+          /ping*|/trace*)
+            P_ARG=$(echo "$TEXT" | awk '{print $2}')
+            if [ -z "$P_ARG" ]; then
+              echo "ping_host" > "$AWAIT_FILE"
+              send_msg "$CHAT_ID" "📡 Напишите домен или IP для пинга и трассировки:" "$CANCEL_KB"
+            else
+              send_msg "$CHAT_ID" "⏳ Проверяю <code>${P_ARG}</code>..."
+              send_msg "$CHAT_ID" "$(cmd_ping_trace "$P_ARG")"
+            fi
+            ;;
           *"Политики"|"/policies") send_policies_devices_menu "$CHAT_ID" ;;
           *"WireGuard"|"/wg") send_wg_menu "$CHAT_ID" ;;
           *"qWDTT"|"/wdtt") send_wdtt_menu "$CHAT_ID" ;;
-          *"Устройства"|"/devices") send_msg "$CHAT_ID" "$(cmd_devices)" ;;
-          *"Скорость"|"/speed")
-            send_msg "$CHAT_ID" "⏳ Замеряю скорость всех активных каналов (Google + Яндекс CDN)..."
-            RES="$(cmd_speed)"
-            send_msg "$CHAT_ID" "$RES"
-            ;;
+          *"Устройства"|"/devices") send_devices_menu "$CHAT_ID" ;;
+          *"Скорость"|"/speed") send_speed_menu "$CHAT_ID" ;;
           *"Wake-on-LAN"|"/wol") send_wol_menu "$CHAT_ID" ;;
           /addl2tp*)
             set -- $TEXT; shift
@@ -1428,7 +2128,7 @@ while true; do
               ndmc -c "system reboot" >/dev/null 2>&1
             fi
             ;;
-          *"Отмена") rm -f "$REBOOT_FLAG" "$AWAIT_FILE" /tmp/tgbot_vpnwiz_*; send_msg "$CHAT_ID" "Отменено." ;;
+          *"Отмена") rm -f "$REBOOT_FLAG" "$AWAIT_FILE" /tmp/tgbot_vpnwiz_* /tmp/tgbot_vpn_target; send_msg "$CHAT_ID" "Отменено." ;;
           *) send_msg "$CHAT_ID" "Используйте кнопки меню ниже." ;;
         esac
       done
